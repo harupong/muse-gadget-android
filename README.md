@@ -12,7 +12,7 @@ Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリで
 
 ## 導入
 
-**初回発行前です。** 以下は [JitPack のマルチモジュール配布](https://docs.jitpack.io/building/#multi-module-projects) を利用する場合の例です。`v0.1.0` は公開予定版の例で、発行後は実際のタグを指定してください。ローカル検証は[発行前の確認](docs/muse-protocol-scope.md#発行前の確認)を参照してください。
+[JitPack](https://jitpack.io/#nuitsjp/muse-gadget-android/v0.1.0) から必要なモジュールを取得します。以下は `v0.1.0` で通話とウェイクワードを利用する例です。ローカルでのビルドと検証は[発行前の確認](docs/muse-protocol-scope.md#発行前の確認)を参照してください。
 
 ```kotlin
 // settings.gradle.kts の dependencyResolutionManagement 内
