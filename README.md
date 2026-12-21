@@ -102,7 +102,7 @@ suspend fun ask(store: GadgetStateStore, thread: String, message: String): Strin
 
 ## チャットと添付
 
-- `link.chat("こんにちは")` はメインチャットで自分の `message.user` に続く返信と、送信確認 ID から親子関係をたどれる返信を返します。他の利用者が送信した後も、受信中の返信は最後まで追います。表示できる文がないままタスクが完了した場合は空のリストを返します。タスク失敗は `IOException`、全体の期限切れは `TimeoutCancellationException` です。同じ接続・同じチャットでの `chat()` は順番に処理します。順番待ちも `timeoutMs` に含まれ、待機中に期限が切れた要求は送信しません。
+- `link.chat("こんにちは")` はメインチャットで自分の `message.user` に続く返信と、送信確認 ID から親子関係をたどれる返信を返します。他の利用者が送信した後も、受信中の返信は最後まで追います。表示できる文がないままタスクが完了した場合は空のリストを返します。ウィジェットや commentary だけを受け取ってタスク完了前に購読が切れた場合や、タスクが失敗した場合は `IOException`、全体の期限切れは `TimeoutCancellationException` です。同じ接続・同じチャットでの `chat()` は順番に処理します。順番待ちも `timeoutMs` に含まれ、待機中に期限が切れた要求は送信しません。
 - `sessionId` にサイドチャット ID を指定すると、最初の購読が HTTP 404 の場合だけ、1回の送信でスレッドを作成して再購読します。`link.openSideChat(id).exists` は作成せずに存在を調べます。
 - サイドチャットでは `chatHistory` によりセッション、端末、送信確認 ID、`root_message_execution_id` を照合します。照合中に新しい返信が届いたら取り直し、返信が落ち着いてから5秒以内に履歴が揃わなければ `IOException` を返します。
 - 送信だけなら `sendChat`、WAV 音声ノートには `sendVoice(wavBytes, message = "要約して")`、画像には `sendImage(bytes, "image/png", message = "説明して")` を使います。添付は1バイトから2 MiB までで、画像は JPEG、PNG、GIF、WebP に対応します。音声ノートの `voice` を省略すると返信形式は Muse が決めます。

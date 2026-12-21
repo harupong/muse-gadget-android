@@ -202,6 +202,7 @@ def verify_link(kt):
             thread.join(timeout=5)
     print("PASS: avatar retains cached files/revision across six bad transfers and accepts exactly 8 MiB")
     print("PASS: sound.play transfers and typed errors, no second download while preparing or playing")
+    print("PASS: chat EOF distinguishes widget-only, commentary-only and unfinished replies from completed or visible answers")
     print("PASS: main chat, 404 creation, concurrent history, empty/failed/stale replies, chunked WAV/image uploads and TTS fallback")
     print("PASS: RTC hangup/cancel/BYE/silence timer/ICE cancellation closed media and acknowledged five end-call requests")
     print("PASS: timeout/cancel stream resets and unpair preceding a malformed control frame")

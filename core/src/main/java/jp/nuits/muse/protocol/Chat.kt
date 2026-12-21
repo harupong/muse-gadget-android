@@ -252,10 +252,11 @@ private suspend fun LinkSession.awaitReplies(
             val status = turn.terminalStatus
             if (status != null && status != "completed") throw IOException("Muse task $status")
             val quiet = if (ended) 0 else turn.remainingMs()
-            if (ended && turn.finalText == null && (turn.replies.isNotEmpty() || status == null))
-                throw IOException("Chat subscription ended before reply")
             if (quiet <= 0) {
                 val visible = turn.visible()
+                // A widget or commentary may be followed by the actual answer until the task completes.
+                if (ended && (turn.replies.any { !it.done } || (visible.isEmpty() && status == null)))
+                    throw IOException("Chat subscription ended before reply")
                 if (!side || visible.isEmpty()) return@coroutineScope visible
                 if (deadline == null) deadline = System.nanoTime() + 5_000_000_000L
                 if (lookup == null) lookup = async {

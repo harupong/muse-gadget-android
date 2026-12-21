@@ -7,6 +7,17 @@ import java.io.IOException
 
 /** Runs only against chat_peer.py. Failed checks include the violated protocol condition. */
 internal suspend fun LinkSession.exerciseChat() {
+    for (message in listOf("eof-widget", "eof-commentary", "eof-draft")) {
+        val result = runCatching { chat(message, timeoutMs = 2_000) }
+        val failure = result.exceptionOrNull()
+        check(failure is IOException && failure.message == "Chat subscription ended before reply") {
+            "$message expected a premature EOF, got $result"
+        }
+    }
+    check(chat("eof-empty", timeoutMs = 2_000).isEmpty())
+    check(chat("eof-no-rows", timeoutMs = 2_000).isEmpty())
+    check(chat("eof-visible", timeoutMs = 2_000).single().text == "answer")
+
     coroutineScope {
         val first = async(start = CoroutineStart.UNDISPATCHED) { chat("main", timeoutMs = 5_000) }
         val second = async(start = CoroutineStart.UNDISPATCHED) { chat("quiet", timeoutMs = 8_000) }

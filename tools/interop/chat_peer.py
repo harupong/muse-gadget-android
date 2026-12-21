@@ -65,6 +65,21 @@ class ChatPeer:
         side = self.side
         assert body.pop("session_id", None) == side
         assert body.pop("output_modality") == ("voice" if side == "thread" else "text")
+        if body["message"].startswith("eof-"):
+            assert side is None
+            widget = ("message.assistant", "r", {"display_text": "[[hatch_widget:x]]"})
+            completed = ("task.status", None, {"status": "completed"})
+            rows = {
+                "eof-widget": [widget],
+                "eof-commentary": [("message.assistant", "r", {"recipient": "commentary", "display_text": "hidden"})],
+                "eof-draft": [("delta.text_append", "r", {"text": "unfinished"}), completed],
+                "eof-empty": [widget, completed],
+                "eof-no-rows": [completed],
+                "eof-visible": [("message.assistant", "r", {"display_text": "answer"})],
+            }[body["message"]]
+            self.response(sid, b'{"message_id":"note","session_id":"main"}')
+            self.events([("message.user", "note", {}), *rows], end=True)
+            return
         if body == {"message": "quiet"}:
             assert side is None and not self.quiet
             self.quiet = True
