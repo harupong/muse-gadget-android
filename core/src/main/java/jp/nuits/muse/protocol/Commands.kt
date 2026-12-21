@@ -1,0 +1,127 @@
+package jp.nuits.muse.protocol
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class JsonType {
+    STRING, INTEGER, NUMBER, BOOLEAN, OBJECT, ARRAY;
+
+    internal fun accepts(value: Any?) = when (this) {
+        STRING -> value is String
+        INTEGER -> value is Int || value is Long || value is java.math.BigInteger
+        NUMBER -> value is Number && value.toDouble().isFinite()
+        BOOLEAN -> value is Boolean
+        OBJECT -> value is JSONObject
+        ARRAY -> value is JSONArray
+    }
+}
+
+data class Parameter(val type: JsonType, val description: String)
+
+class Command(
+    val name: String,
+    private val description: String,
+    required: Map<String, Parameter> = emptyMap(),
+    optional: Map<String, Parameter> = emptyMap(),
+    val timeoutMs: Long = 30_000,
+    internal val handler: suspend (JSONObject) -> JSONObject,
+) {
+    private val required = required.toMap()
+    private val optional = optional.toMap()
+
+    init {
+        require(name.length <= 64 && name.matches(Regex("""[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+""")))
+        require(name.substringBefore('.') !in setOf("system", "file", "device", "link"))
+        require(description.isNotBlank() && timeoutMs in 1..600_000)
+        require(required.keys.intersect(optional.keys).isEmpty())
+    }
+
+    private fun schema(params: Map<String, Parameter>) = JSONObject().apply {
+        for ((key, param) in params) {
+            put(key, JSONObject().put("type", param.type.name.lowercase()).put("description", param.description))
+        }
+    }
+
+    internal fun spec() = JSONObject().put("description", description)
+        .put("required", schema(required)).put("optional", schema(optional))
+        .put("timeout_ms", timeoutMs + 5_000)
+
+    internal suspend fun execute(args: JSONObject): JSONObject {
+        val clean = JSONObject()
+        for ((key, param) in required + optional) {
+            if (!args.has(key) && key !in required) continue
+            val value = args.opt(key)
+            if (!param.type.accepts(value)) return failure("$key must be ${param.type.name.lowercase()}")
+            clean.put(key, value)
+        }
+        return try {
+            val output = withTimeoutOrNull(timeoutMs) {
+                handler(clean).also { currentCoroutineContext().ensureActive() }
+            } ?: return failure("command timed out")
+            JSONObject().put("ok", true).put("payload", output)
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            failure("command cancelled")
+        } catch (_: Exception) {
+            failure("command failed")
+        }
+    }
+}
+
+private fun failure(message: String) = JSONObject().put("ok", false).put("error", message)
+
+internal const val MAX_CONTROL_BYTES = 256 * 1024
+
+/** The accepted command set belongs to exactly one registration on one session. */
+internal class CommandDispatcher(
+    private val device: DeviceDescription,
+    commands: List<Command>,
+    requestId: String,
+) {
+    private val accepted = mutableMapOf<String, Command>()
+    private val slots = Semaphore(4)
+    val registration = device.registerMessage(requestId)
+    val omitted: Set<String>
+
+    init {
+        require(commands.distinctBy { it.name }.size == commands.size) { "duplicate command" }
+        require(ControlFraming.encodeMessage(registration).size <= MAX_CONTROL_BYTES) { "device metadata too large" }
+        val specs = registration.getJSONObject("params").getJSONObject("commands_v2")
+        val skipped = mutableSetOf<String>()
+        for (command in commands) {
+            specs.put(command.name, command.spec())
+            if (ControlFraming.encodeMessage(registration).size > MAX_CONTROL_BYTES) {
+                specs.remove(command.name)
+                skipped.add(command.name)
+            } else {
+                accepted[command.name] = command
+            }
+        }
+        omitted = skipped
+    }
+
+    suspend fun dispatch(id: String, name: String, params: Any?, owned: () -> Boolean): JSONObject? {
+        fun envelope(result: JSONObject) = result.put("id", id).put("method", "link.result")
+        if (id.isEmpty() || !owned()) return null
+        val result = when {
+            params !is JSONObject -> failure("params must be an object")
+            name == "device.guide" -> JSONObject().put("ok", true).put("payload", device.guidePayload())
+            else -> slots.withPermit {
+                if (!owned()) return null
+                accepted[name]?.execute(params) ?: failure("unsupported command")
+            }
+        }
+        // Measure the actual wire JSON, including escapes and UTF-8 expansion.
+        val reply = envelope(result)
+        val size = runCatching { ControlFraming.encodeMessage(reply).size }.getOrNull()
+        if (size != null && size <= 96 * 1024) return reply
+        val error = envelope(failure("command output too large or invalid"))
+        return error.takeIf { ControlFraming.encodeMessage(it).size <= MAX_CONTROL_BYTES }
+    }
+}

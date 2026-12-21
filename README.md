@@ -1,82 +1,119 @@
 # muse-gadget-android
 
-Meta の [muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk)（Wi-Fi / Cloud 直結型 Muse Link プロトコル一式）を Kotlin / Android 向けに移植・パッケージングするクライアントライブラリです。
+Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリです。[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) のプロトコルを実装しています。Android 11（API 30）以上を対象とし、UI や端末の操作は利用アプリで実装します。
 
-公開アプリである [echo-muse](https://github.com/nuitsjp/echo-muse) やそのフォーク利用者が、プロトコル追随やネイティブビルドを個別に保守することなく、UI や独自コマンドのカスタマイズに専念できるようにすることを目的としています。
+| AAR | 機能 | 依存関係 |
+|---|---|---|
+| `core` | BLE Pairing v5、Device API、Noise XX、Link、コマンド、チャット、TTS、クラッシュ報告 | ネイティブ依存なし |
+| `media-rtc` | リアルタイム音声、H.264 映像受信、Opus 双方向通話、アバター同期、`sound.play` | 同じ版の `core` を自動取得 |
+| `wakeword` | Hey Muse 推論、24 kHz から 16 kHz への変換、プリロール | 単独で利用可能 |
 
-全体のリポジトリ構成・背景・移行手順および `synoa` との関係については、管理リポジトリ（`nuitsjp/muse-gadget-sdk-management`）の `README.md` もあわせて参照してください。
+`media-rtc` と `wakeword` は `armeabi-v7a` と `arm64-v8a` の JNI を同梱します。利用アプリでの JNI 再ビルドは不要です。
 
----
+## 導入
 
-## 1. 配布方針と公開タイミング
+**初回発行前です。** 以下は [JitPack のマルチモジュール配布](https://docs.jitpack.io/building/#multi-module-projects) を利用する場合の例です。`v0.1.0` は公開予定版の例で、発行後は実際のタグを指定してください。ローカル検証は[発行前の確認](docs/muse-protocol-scope.md#発行前の確認)を参照してください。
 
-- **配布経路**：[JitPack](https://jitpack.io/)（利用者が GitHub PAT 等の認証設定なしで `./gradlew` ビルドできるようにするため、GitHub Packages Maven ではなく JitPack を採用）
-- **想定 Maven 座標**：`com.github.nuitsjp.muse-gadget-android:<module>:<tag>`（単一 AAR とする場合は `com.github.nuitsjp:muse-gadget-android:<tag>`）
-- **公開設定の切り替え**：リポジトリ作成時点では **Private** です。初回実装・検証・`THIRD_PARTY_NOTICES.md` の整備が完了し、`echo-muse` から JitPack 経由で参照する段階で **Public** に変更します。
-- **ライセンス**：本体コードは [MIT License](LICENSE)。同梱するネイティブバイナリ（ExecuTorch / ESP-NN / TFLite Microfrontend / libopus 等）および公式テストベクターの著作権表示・ライセンス条件は `THIRD_PARTY_NOTICES.md` に明記します。
+```kotlin
+// settings.gradle.kts の dependencyResolutionManagement 内
+repositories {
+    google()
+    mavenCentral()
+    maven("https://jitpack.io") {
+        content { includeGroup("com.github.nuitsjp.muse-gadget-android") }
+    }
+}
+```
 
----
+```kotlin
+// アプリの build.gradle.kts
+dependencies {
+    val version = "v0.1.0"
+    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:$version")
+    implementation("com.github.nuitsjp.muse-gadget-android:wakeword:$version")
+}
+```
 
-## 2. モジュール構成と移植対象の範囲
+テキスト対話だけなら `com.github.nuitsjp.muse-gadget-android:core:$version` を指定します。
 
-上流 `meta/muse-gadget-sdk` のうち、Wi-Fi で直接 Muse VM に接続するガジェットに必要な全機能を以下の 3 モジュール構成（予定）で提供します。現在の `echo-muse` にある実装をベースに抽出し、未実装だったテキストチャット応答抽出・TTS・コマンド契約検証・64bit ABI 対応を追加します。
+## ペアリングと保存
 
-### `:core`（通信・認証・制御・テキスト対話）
+- アプリ専用のバックアップ対象外ディレクトリを `GadgetStateStore` に渡します。例は `GadgetStateStore(File(context.noBackupFilesDir, "muse"))` です。保存内容は平文なので、利用者間で共有したりログに出力したりしないでください。保存先ごとに同じインスタンスを使います。
+- `AndroidBlePairingServer` には Bluetooth が有効で BLE Peripheral として機能する端末が必要です。Android 12 以降では `BLUETOOTH_CONNECT` と `BLUETOOTH_ADVERTISE` をアプリから実行時に要求します。ペアリングごとにインスタンスを作成して `start()` を呼びます。受付中は Bluetooth の表示名を一時的に変更します。終了時は `stop()` を呼びます。
+- SDK トークンを使う場合は `store.saveSdkToken(...)` をペアリング開始前に実行します。トークンは `confirm_app` の確認後の暗号化ステータスに含めます。
+- `wifi: "optional"` を通知します。SSID とパスワードが空または省略された場合はトークンのみ保存します。新しいネットワークへの接続が必要な場合は `WifiSetup` を渡し、指定の認証方式を守って接続できた場合だけ `true` を返します。アプリ側で必要な権限と利用者の同意を取得してください。
+- 単回使用トークンの更新には `store.refresh(pairing)`、VM 起動には `store.wake(pairing, vmId)` を使います。更新後はペアリング情報を読み直します。別プロセスや複製した保存先から同じトークンを同時に更新しないでください。
 
-| 機能領域 | 上流の主な対応パス | 初期移植ベースと実装要件 |
-| --- | --- | --- |
-| BLE Pairing v5・フレーミング | `linux/src/musegadget/ble_framing.py`, `pairing.py`, `pair.py`, `ble_setup.py`, `ble_server.py`, `protocols/README.md` | `echo-muse` の `BlePairing.kt` / `AndroidBleGattServer.kt` を汎用化。`confirm_app`、3 バイト分割フレーミング、`sdk_token` 送信、`wifi: "optional"` / Wi-Fi 設定コールバックに対応。 |
-| デバイス認証・VM API・TLS | `linux/src/musegadget/muse_api.py`, `server_hosts.py`, `tls.py`, `identity.py`, `config.py` | `echo-muse` の `MuseApiAndLink.kt` / `MuseTrustManager.kt` / `RequestGates.kt` / `GadgetStateStore.kt`。侵害済み Root CA 拒否、同一オリジンリダイレクト制限、`hatch_refresh:` 二重付与防止、単回使用 `refresh_token` 保護、`vm/wake` ジッター付きバックオフを維持。 |
-| Noise XX 多重ストリーム | `linux/src/musegadget/noise/*` | `echo-muse` の `NoiseStack.kt`（`Noise_XX_25519_AESGCM_SHA256`、65,489 バイトチャンク分割、Protobuf エンベロープ）。 |
-| Link 制御・デバイス記述・障害報告 | `linux/src/musegadget/link_client.py`, `streaming.py`, `service.py`, `device_guide.py`, `error_report.py`, `protocols/DEVICE.md`, `protocols/ERROR_REPORT.md` | `/api/gadget/control` セッション、`device.guide`（構造化 `capabilities` 対応）、次回登録時のクラッシュ報告（`error_report`）を実装。 |
-| カスタムコマンド・ディスパッチャ | `linux/src/musegadget/executor.py`, `commands.py`（OS 固有部を除く） | 下記「3. コマンドディスパッチャ仕様」の 5 項目を実装し、アプリ側が `suspend (JSONObject) -> JSONObject` ハンドラーを型安全に登録できるようにする。 |
-| テキストチャット・TTS ストリーム | `linux/src/musegadget/muse_turn.py`, `link_client.py` (`send_chat`, `stream_tts`), `protocols/test-vectors/reply-text-v1.json` | **新規追加**（`synoa/internal/muse/chat/` に Go 版の先行実装あり）。`root_message_execution_id` による最終応答抽出（commentary 除外・delta 完了待機）と返信音声ストリーム取得を実装。 |
+## Link での対話例
 
-### `:media-rtc`（リアルタイム音声・映像通話・アバター）
+ペアリング済みの端末からサイドチャットに1件送信する例です。アプリが用意した空でないスレッド ID を `thread` に渡します。接続を維持するアプリでは `run` の終了結果（`LinkOutcome`）に応じて再接続や再認証を管理してください。
 
-| 機能領域 | 上流の主な対応パス | 初期移植ベースと実装要件 |
-| --- | --- | --- |
-| リアルタイム音声通話 | `linux/src/musegadget/voice_call.py`, `voice_audio.py`, `voice_gate.py`, `linux/tests/vectors/realtime_voice.json` | `echo-muse` の `RealtimeVoiceCall.kt` / `SpeechActivity.kt` / `CallSilenceTimer.kt`（24kHz PCM16LE、割り込み後の返信音声フェンシング、admission レコード設定）。 |
-| アバター同期・VM 音声再生 | `esp32/components/muse/muse_avatar*`, `esp32/main/sound_play.c` | `echo-muse` の `AvatarSync.kt`（`/api/gadget/identity` 静止画・状態別 MP4 取得）に加え、ESP32 側で先行追加された `sound.play`（VM 上の MP3 再生）にも対応。 |
-| RTC 映像・Opus 双方向通話 | `linux/src/musegadget/video_call.py`, `voice_video.py`, `rtc/*`, `protocols/VIDEO.md` | `echo-muse` の `RtcVideoCall.kt` / `RtcCryptoAndStun.kt` / `RtpH264.kt` / `MuseOpus.kt` および `libmuse_opus.so`（Thrift Compact JOIN、STUN、RFC 3711 SRTP/SRTCP、RTP H.264 再構成）。Surface 描画や `AudioRecord`/`AudioTrack` 入出力はインターフェース化し、既定の Android 実装を同梱する。 |
+```kotlin
+import jp.nuits.muse.audio.AndroidSoundPlayer
+import jp.nuits.muse.audio.soundPlayCommand
+import jp.nuits.muse.protocol.*
+import kotlinx.coroutines.*
+import org.json.JSONObject
 
-### `:wakeword`（ウェイクワード検知）
+suspend fun ask(store: GadgetStateStore, thread: String, message: String): String =
+    withContext(Dispatchers.IO) {
+        val pairing = checkNotNull(store.loadPairing())
+        val owner = pairing.pairingId
+        val (vms, status) = MuseApi.fetchVmsWithStatus(
+            pairing.accessToken, ServerHosts.apiRoot(pairing.apiUrlV2)
+        )
+        check(status == 200)
+        val vm = checkNotNull(MuseApi.selectVm(vms, pairing.preferredVmId))
+        val device = DeviceDescription(
+            nodeId = pairing.nodeId,
+            displayName = "Desk",
+            version = "1.0",
+            guide = "Use desk.read to read a label. Use sound.play for short MP3 clips.",
+            capabilities = JSONObject().put("audio", true),
+        )
+        val read = Command("desk.read", "Read a label",
+            required = mapOf("key" to Parameter(JsonType.STRING, "Label key")),
+        ) { args ->
+            JSONObject().put("label", args.getString("key"))
+        }
+        AndroidSoundPlayer().use { player ->
+            val link = LinkSession(
+                noiseHost = ServerHosts.noiseHost(pairing.noiseHost),
+                vmId = MuseApi.vmSessionId(vm),
+                vmAuthToken = vm.vmAuthToken,
+                device = device,
+                ownerGuard = { store.pairingMatchesOwner(owner) },
+                commands = { listOf(read, soundPlayCommand(player)) },
+                crashReports = store.crashReports,
+            )
+            val stop = CompletableDeferred<Unit>()
+            val connection = launch { link.run(stop) }
+            try {
+                link.waitRegistered()
+                link.chat(message, sessionId = thread).joinToString("\n") { it.text }
+            } finally {
+                stop.complete(Unit)
+                connection.join()
+            }
+        }
+    }
+```
 
-| 機能領域 | 上流の主な対応パス | 初期移植ベースと実装要件 |
-| --- | --- | --- |
-| Hey Muse 推論エンジン JNI | `esp32/components/muse_wakeword/**/*`, `linux/wakeword/**/*`, `linux/src/musegadget/wakeword*.py` | `echo-muse` の `MuseWakeWord.kt` / `native/wakeword/muse_wakeword_jni.c` / `scripts/build_wakeword.py`。ExecuTorch + ESP-NN + TFLite Microfrontend による推論と 24kHz→16kHz リサンプラー。 |
+- `Command` のハンドラーは成功時のペイロードを返します。例外・タイムアウト時は SDK が `ok: false` と `error` を返します。キャンセル可能な処理を使い、ブロッキング処理は適切なディスパッチャーで実行してください。
+- 名前はドット区切りの小文字英数字と下線で、各部分は英字から始めます。全体で64文字以内です。`system.`、`file.`、`device.`、`link.` は予約されています。`device.guide` は SDK が登録します。
+- 実行制限は1〜600,000 ms、既定30,000 ms です。登録時のみ5,000 ms を加えます。登録全体が256 KiB を超える定義は実行対象からも外し、`onCommandsOmitted` で通知します。応答全体が96 KiB を超えた場合はエラーを返します。引数は必須・任意の型を確認し、宣言した項目だけを渡します。
+- `chat` は購読を開いてから送信します。サイドチャットでは履歴のセッション、端末、送信確認 ID と `root_message_execution_id` を照合します。送信だけなら `sendChat`、履歴の照合は `chatHistory` を使います。音声返信は `voice = true` を指定し、返信の `messageId` を `streamTts` に渡して MP3 断片を受け取ります。
+- 障害報告は任意です。常駐サービスの実行全体を `store.crashReports.trackService { ... }` で囲み、同じ `crashReports` を Link に渡します。処理から漏れた例外の回数を記録し、次の登録成功後に送ります。例外の本文やスタックは送りません。OS による強制終了は検出しません。
 
-- **ネイティブ ABI 対応要件**：`:media-rtc`（`libmuse_opus.so`）と `:wakeword`（`libmuse_wakeword.so`）は、Echo Show 5 第 2 世代向けの **`armeabi-v7a`** に加え、一般的な Android 端末・タブレットでも NDK なしでそのまま利用できるよう **`arm64-v8a`**（必要に応じてエミュレータ用 `x86_64` も）をビルドして AAR に含めます。
+## 音声・映像・ウェイクワード
 
----
+`RealtimeVoiceCall` と `RealtimeVideoCall` の `run` は `VoicePcmSource` と `VoicePcmSink` を受け取ります。既定の実装は `AndroidMic24kCapture` と `AndroidPcm24kTrack` です。音声は 24 kHz、モノラル、PCM16LE です。録音前にアプリで `RECORD_AUDIO` を取得し、終了したら両方を閉じます。映像は `VideoH264Sink` を実装するか、`AndroidH264SurfaceDecoder.attachSurface` を使い、終了時に `release()` を呼びます。
 
-## 3. コマンドディスパッチャ仕様（`executor.py` / `commands.py` からの抽出範囲）
+`AvatarSync.sync` はアプリ専用の保存先に静止画と状態別 MP4 を同期します。`soundPlayCommand` は同じ VM の MP3（最大512 KiB）を取得し、30秒まで再生します。成功は再生開始を示します。`WakeWordDetector` には 24 kHz のモノラル音声を `ShortArray` で渡し、終了時に `close()` を呼びます。
 
-Linux の子プロセス起動や Android 固有の端末操作は SDK に含めず、以下の **5 つのプロトコル契約** のみをディスパッチャとして実装します。
+## ビルドと検証
 
-1. **コマンド名と定義の検証**：名前形式 `[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+`（最大 64 文字）、予約プレフィックス（`system.` / `file.` / `device.` / `link.`）の衝突拒否、`timeout_ms`（1〜600,000ms、既定 30,000ms）の範囲検査。
-2. **猶予時間の自動付与**：`link.register` の `commands_v2` へ登録する際、ハンドラーの実行制限より **+5,000ms（`TIMEOUT_GRACE_MS`）長い `timeout_ms`** を Muse に申告し、タイムアウト応答が返る前に Muse 側が待機切れになるのを防ぐ。
-3. **登録メッセージのサイズ予算管理**：`link.register` 全体のエンコード長が制御ストリーム上限（256 KiB）を超えないか実測し、超過するコマンドを登録・実行対象から安全に除外する。
-4. **呼び出し引数の型検証とフィルタリング**：`link.invoke` 受信時に `required` / `optional` の JSON 型（`string`, `integer`, `number`, `boolean`, `object`, `array`）を検証し、未宣言キーを除去してハンドラーに渡す。
-5. **実行タイムアウトと出力上限保護**：宣言された `timeout_ms` でコルーチンを打ち切り、応答ペイロードが制御ストリーム上限を超えないよう（非 ASCII 文字の JSON エスケープ膨張を考慮して 96 KiB 目安で）切り詰めまたはエラー化し、失敗時は `{"ok": false, "error": "..."}` に統一する。
+JDK 17、Android SDK 35、Build Tools 36.0.0 を使用します。`./gradlew test lint assembleRelease` で検証し、各モジュールの `build/outputs/aar/` に AAR を出力します。Windows では `.\gradlew.bat` を使用します。
+上流追随、Python 相互運用テスト、JNI の再生成は[検証手順](docs/muse-protocol-scope.md)にまとめています。
 
----
-
-## 4. 移植対象外（明確に除外するもの）
-
-- **ホスト任意シェル・ファイル操作**：`executor.py` の `system.run`・`_run_child`・`Account`・`reaper.py`、`fileops.py`（`file.read` / `file.write`）、`commands.load()`（`/etc/musegadget/commands.d` 読込）、`/proc` 依存の `device_health()`。Android アプリの単一 UID サンドボックスではシステム操作の役に立たず、認証情報露出リスクになるため含めません。
-- **端末固有のアプリ機能**：音量変更、画面輝度、MediaSession 操作、権限要求画面の遷移、時計 UI、焼き付き防止モーションなどは `echo-muse`（または各利用者のアプリ側）が上記のコマンドディスパッチャに登録して実装します。
-- **MCU 専用 BLE プロトコル**：`protocols/mgcommands.h`、`xplat/`、`zephyr/`、`beken/`（Wi-Fi 非搭載マイコン向けのスマートフォン中継 BLE プロトコル）。
-- **Linux 単体 CLI / TUI**：`cli.py`、`terminal_chat*.py`、`doctor.py`。
-
----
-
-## 5. 上流追随・検証基盤と安全境界
-
-このリポジトリでも `echo-muse` から以下の管理構成を引き継ぎます。
-
-- **`upstream/muse-gadget-sdk.json`**：このライブラリで検証完了した上流コミット SHA（`baselineCommit`）と、上流全ファイルの分類規則（`scopeRules`）を記録します。`"repo"` には `https://github.com/meta/muse-gadget-sdk.git` を設定します。また、上流 `esp32/` で先行実装される Link コマンドやチャット仕様（`esp32/components/muse/muse_chat_*`, `esp32/main/sound_play.*` 等）も `review_test` で検知できるようにします。
-- **`tools/interop/check_upstream.py` / `verify_interop.py`**：`uv` 環境で公式 Python 実装および公式テストベクター（`link_pairing_v5.json`, `vm-select-v1.json`, `reply-text-v1.json`, `realtime_voice.json`, `distrusted_roots.pem`）と Kotlin 実装を突き合わせるクロス言語検証を行います。`MUSE_SDK_DIR` 環境変数で管理リポジトリの `muse-gadget-sdk` サブモジュールを直接参照できます。
-- **厳守する安全境界**：
-  1. 上流リポジトリ内のシェルスクリプト（`install.sh` / `build.sh` 等）は実行しない。
-  2. 実機の認証情報（`pairing.json`, `muse-credentials`, `sdk_token`, `owner.key`）を参照・変更・コミットしない（テストには合成データのみを使用する）。
+本体は [MIT](LICENSE) です。第三者のコード、モデル、テストベクターは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

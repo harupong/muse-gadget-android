@@ -1,0 +1,1 @@
+-keep class jp.nuits.muse.rtc.MuseOpusNative { native <methods>; }
