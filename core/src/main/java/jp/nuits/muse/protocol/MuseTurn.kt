@@ -3,11 +3,18 @@ package jp.nuits.muse.protocol
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class ChatReceipt(val messageId: String, val sessionId: String?)
+data class ChatReceipt(
+    val messageId: String,
+    val sessionId: String?,
+    val replyToMessageId: String? = null,
+    val isThread: Boolean = false,
+) {
+    internal val userIds get() = setOfNotNull(messageId, replyToMessageId)
+}
+
 data class ChatReply(val messageId: String, val text: String, val done: Boolean, val bound: Boolean = false)
 
 internal fun JSONObject.string(key: String) = (opt(key) as? String)?.takeIf { it.isNotEmpty() }
-private fun String.bare() = removePrefix("assistant-msg-")
 private fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
 
 private fun JSONObject.finalText(id: String): String? {
@@ -52,77 +59,177 @@ internal fun caption(text: String): String {
     return out.append(text, from, text.length).toString()
 }
 
-/** A single acknowledged request. Feed chat events in order on one coroutine. */
-class MuseTurn(private val receipt: ChatReceipt) {
+private val terminalStatuses = setOf("completed", "failed", "errored", "cancelled", "canceled")
+
+/** Feed events and acknowledgements in order on one coroutine. */
+class MuseTurn(
+    sessionId: String? = null,
+    private val ownsChat: Boolean = false,
+    private val replayScope: ReplayScope? = null,
+) {
+    constructor(receipt: ChatReceipt) : this(receipt.sessionId) { acknowledge(receipt) }
+
+    private var sessionId = sessionId
+    private val userIds = mutableSetOf<String>()
+    private val observed = mutableSetOf<ChatId>()
+    private val pending = mutableListOf<JSONObject>()
+    private var pendingBytes = 0
+    private var acknowledged = false
+    private val followUps = mutableSetOf<String>()
+    private val followUpTasks = mutableSetOf<String>()
+    private val followUpParents = mutableMapOf<String, String>()
     private val byId = linkedMapOf<String, ChatReply>()
-    private val ignored = mutableSetOf<String>()
+    private val ignored = linkedSetOf<String>()
     private val hidden = mutableSetOf<String>()
     private val running = mutableSetOf<String>()
-    private var lastChange = System.nanoTime()
+    internal var lastChange = System.nanoTime()
+        private set
     private var busy = false
-    private var terminal = false
+    var terminalStatus: String? = null
+        private set
     val replies: List<ChatReply> get() = byId.values.toList()
 
     val finalText: String? get() {
-        if (byId.isEmpty() || byId.values.any { !it.done }) return null
+        if (!acknowledged || (followUps.isNotEmpty() && quietMs < 30_000) || byId.isEmpty() || byId.values.any { !it.done }) return null
         return byId.values.map { caption(it.text) }.filter { it.isNotBlank() }.joinToString("\n")
     }
 
-    internal fun remainingMs(): Long {
-        if (busy || running.isNotEmpty() || byId.values.any { !it.done }) return Long.MAX_VALUE
-        // A blank replacement or a widget-only final can precede the actual answer.
-        if (byId.values.none { it.bound && caption(it.text).isNotBlank() } && !terminal) return Long.MAX_VALUE
-        val quiet = if (terminal && byId.isNotEmpty()) 1_000 else 3_000
-        return quiet - (System.nanoTime() - lastChange) / 1_000_000
+    /** Hold events while a second user message is being sent as part of this turn. */
+    fun expectFollowUp() {
+        check(acknowledged)
+        acknowledged = false
     }
 
-    fun feed(event: JSONObject) {
+    fun acknowledge(receipt: ChatReceipt, followUp: Boolean = false) {
+        require(receipt.userIds.all { it.isNotBlank() && it.length <= 512 })
+        if (ownsChat) require(!sessionId.isNullOrBlank() && sessionId == receipt.sessionId && receipt.isThread) {
+            "Side chat acknowledgement mismatch"
+        }
+        if (sessionId == null) sessionId = receipt.sessionId
+        if (followUp) {
+            check(userIds.isNotEmpty())
+            followUps.addAll(receipt.userIds)
+            terminalStatus = null
+            lastChange = System.nanoTime()
+        } else {
+            check(userIds.isEmpty())
+        }
+        userIds.addAll(receipt.userIds)
+        acknowledged = true
+        pending.forEach(::feed)
+        pending.clear()
+        pendingBytes = 0
+    }
+
+    fun retire() {
+        if (ownsChat && replayScope != null) {
+            replayScope.retire(observed)
+            replayScope.retire(userIds.map { ChatId(it) })
+        }
+    }
+
+    private val quietMs get() = (System.nanoTime() - lastChange) / 1_000_000
+    private val waiting get() = !acknowledged || busy || running.isNotEmpty() || byId.values.any { !it.done }
+
+    fun complete() = !waiting && (followUps.isEmpty() || quietMs >= 30_000) &&
+        (terminalStatus != null || quietMs >= 3_000)
+
+    fun settled() = !waiting && terminalStatus != null && followUps.isEmpty() &&
+        quietMs >= if (byId.isEmpty()) 3_000 else 1_000
+
+    internal fun remainingMs(): Long {
+        if (waiting) return Long.MAX_VALUE
+        if (followUps.isNotEmpty()) return 30_000 - quietMs
+        // A blank replacement or a widget-only final can precede the actual answer.
+        if (byId.values.none { it.bound && caption(it.text).isNotBlank() } && terminalStatus == null) return Long.MAX_VALUE
+        val quiet = if (terminalStatus != null && byId.isNotEmpty()) 1_000 else 3_000
+        return quiet - quietMs
+    }
+
+    internal fun hasReply(id: String?) = id?.bare() in byId
+
+    fun feed(event: JSONObject) = feed(event, inWindow = false)
+
+    internal fun feed(event: JSONObject, inWindow: Boolean) {
         if (event.string("type") != "event") return
         val payload = event.optJSONObject("payload") ?: return
-        val session = payload.string("session_id") ?: event.string("session_id")
-        if (session != null && receipt.sessionId != null && session != receipt.sessionId) return
-        update(event, payload, history = false)
+        val session = event.session(payload)
+        if (session != null && sessionId != null && session != sessionId) return
+        if (ownsChat) {
+            if (session == null || session != sessionId) return
+            if (replayScope != null) {
+                val own = replayScope.ids(event, payload, parents = false)
+                if (own.any { it in replayScope }) return
+                val ids = replayScope.ids(event, payload, parents = true)
+                if (acknowledged && ids.any { it !in own && it.value !in userIds && it in replayScope }) return
+                observed.addAll(ids)
+                require(observed.size <= 256) { "Too many activity identifiers" }
+            }
+        }
+        if (!acknowledged) {
+            require(pending.size < 64) { "Too many chat events before acknowledgement" }
+            pendingBytes += listOf("text", "display_text", "content", "transcript")
+                .sumOf { payload.string(it)?.toByteArray()?.size ?: 0 }
+            require(pendingBytes <= 64 * 1024) { "Pending chat text exceeds 64 KiB" }
+            pending.add(event)
+            return
+        }
+        update(event, payload, history = false, inWindow = inWindow)
     }
 
-    private fun update(event: JSONObject, p: JSONObject, history: Boolean) {
+    private fun status(name: String, p: JSONObject, id: String?, parent: String?) {
+        val linked = parent in userIds || byId[parent?.bare()]?.bound == true
+        if (!ownsChat && parent != null && !linked) return
+        val status = p.string("status")
+        val task = p.string("task_id")
+        if (task != null && task.length > 512) return
+        val finished = status in terminalStatuses
+        if (name == "task.status") {
+            if (ownsChat && finished && task !in running && !linked && byId[id]?.bound != true) return
+            if (ownsChat && task != null) {
+                if (status == "running" && running.add(task) && followUps.isNotEmpty()) followUpTasks.add(task)
+                if (finished) running.remove(task)
+                require(running.size <= 256)
+            }
+            if (finished) {
+                followUps.remove(parent)
+                if (followUpTasks.remove(task)) followUps.clear()
+            }
+            if (status != null) terminalStatus = status.takeIf { finished && (!ownsChat || running.isEmpty()) }
+        }
+        val activity = p.string("activity_code") ?: status
+        if (activity != null) busy = activity != "idle" && activity != "online" && activity !in terminalStatuses
+        if (name == "task.status" && terminalStatus != null) busy = false
+        lastChange = System.nanoTime()
+    }
+
+    private fun update(event: JSONObject, p: JSONObject, history: Boolean, inWindow: Boolean = false) {
         val name = event.string("event") ?: if (history) "message.assistant" else return
-        val rawId = p.string("message_id") ?: event.string("message_id") ?: p.string("id")
+        val rawId = event.message(p)
         val id = rawId?.bare()
-        val parent = p.string("reply_to_message_id") ?: p.string("parent_message_id")
-        if (!history && parent != null && parent != receipt.messageId && parent.bare() !in byId) {
-            if (id != null && id != parent.bare() && (name.startsWith("delta.") || name == "message.assistant")) {
-                if (id !in byId || byId[id]?.bound == false) {
-                    require(id.length <= 512 && ignored.size < 256)
-                    byId.remove(id)
-                    ignored.add(id)
-                }
+        val parent = p.parent()
+        if (!history && name in statuses) return status(name, p, id, parent)
+        if (name !in messages || id.isNullOrEmpty() || p.string("role") == "user") return
+        require(id.length <= 512)
+        val self = parent?.bare() == id
+        if (!history && self && id !in byId && !ownsChat) return
+        if (!history && !self && parent != null && parent !in userIds && parent.bare() !in byId) {
+            if (byId[id]?.bound != true) {
+                byId.remove(id)
+                hidden.remove(id)
+                ignored.remove(id)
+                ignored.add(id)
+                if (ignored.size > 256) ignored.remove(ignored.first())
             }
             return
         }
-        if (!history && (name == "agent.status" || name == "task.status")) {
-            val status = p.string("status")
-            val task = p.string("task_id")
-            if (task != null && task.length > 512) return
-            if (parent == null && id !in byId && task !in running && sessionUnrelated(p)) return
-            if (name == "task.status") {
-                terminal = status in setOf("completed", "failed", "errored", "cancelled", "canceled")
-                if (task != null) {
-                    if (terminal) running.remove(task) else if (status == "running") running.add(task)
-                    require(running.size <= 256)
-                }
-            }
-            val activity = p.string("activity_code") ?: status
-            busy = !terminal && activity != null && activity !in setOf("idle", "online")
-            lastChange = System.nanoTime()
-            return
-        }
-        if (name !in setOf("delta.message_start", "delta.text_append", "delta.message_done", "message.assistant")) return
-        if (id.isNullOrEmpty() || p.string("role") == "user") return
-        if (id in ignored || (id !in byId && parent?.bare() == id)) return
-        require(id.length <= 512 && (id in byId || byId.size < 32))
+        if (id in ignored) return
+        require(id in byId || byId.size < 32)
         val previous = byId[id] ?: ChatReply(rawId, "", false)
         val row = name == "message.assistant"
-        val bound = history || previous.bound || parent == receipt.messageId || byId[parent?.bare()]?.bound == true
+        val bound = history || previous.bound || ownsChat || inWindow || parent in userIds ||
+            byId[parent?.bare()]?.bound == true
+        if (parent != null && parent in followUps) followUpParents[id] = parent
         if (previous.done && !row) {
             if (bound && !previous.bound) byId[id] = previous.copy(bound = true)
             return
@@ -142,11 +249,9 @@ class MuseTurn(private val receipt: ChatReceipt) {
         }.replace(controls, "")
         require(text.toByteArray().size <= 64 * 1024) { "reply exceeds 64 KiB" }
         byId[id] = previous.copy(text = text, done = ready, bound = bound)
+        if (ready) followUpParents.remove(id)?.let { followUps.remove(it) }
         lastChange = System.nanoTime()
     }
-
-    private fun sessionUnrelated(p: JSONObject) =
-        receipt.sessionId == null || p.string("session_id") != receipt.sessionId
 
     companion object {
         /** Only a matching user receipt may establish the execution ID, even if rows arrive out of order. */
@@ -160,7 +265,7 @@ class MuseTurn(private val receipt: ChatReceipt) {
                 Triple(event, p, root)
             }
             val root = rows.filter { (_, p) ->
-                p.string("role") == "user" && p.string("message_id") == receipt.messageId
+                p.string("role") == "user" && p.string("message_id") in receipt.userIds
             }.map { it.third }.distinct().singleOrNull() ?: return null
             val turn = MuseTurn(receipt)
             for ((index, entry) in rows.withIndex()) {

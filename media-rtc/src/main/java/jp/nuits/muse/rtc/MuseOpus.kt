@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.roundToInt
+import kotlin.math.round
 import kotlin.math.sin
 
 object MuseOpusNative {
@@ -101,7 +101,7 @@ class Pcm24To48Upsampler {
         var prev = prevSample
         for (i in 0 until count) {
             val cur = inBuf.short.toInt()
-            val mid = (prev + cur) / 2
+            val mid = (prev + cur) shr 1
             outBuf.putShort(mid.toShort())
             outBuf.putShort(cur.toShort())
             prev = cur
@@ -115,24 +115,26 @@ class Pcm24To48Upsampler {
 class Pcm48To24Downsampler {
     companion object {
         private val TAPS: DoubleArray = run {
-            val count = 15
+            val count = 64
             val cutoff = 0.45
             val mid = (count - 1) / 2.0
             val raw = DoubleArray(count) { k ->
                 val offset = k - mid
-                val sinc = if (offset == 0.0) 2.0 * cutoff else sin(2.0 * PI * cutoff * offset) / (PI * offset)
+                val angle = PI * cutoff * offset
+                val sinc = sin(angle) / angle
                 val win = 0.5 * (1.0 - cos(2.0 * PI * k / (count - 1)))
                 sinc * win
             }
             val sum = raw.sum()
-            DoubleArray(count) { i -> raw[i] / sum }
+            DoubleArray(count) { i -> raw[count - 1 - i] / sum }
         }
     }
 
     private val history = DoubleArray(TAPS.size - 1)
-    private var parity = 0
+    private var parity = 1
 
     fun feed(pcm48kLe: ByteArray): ByteArray {
+        require(pcm48kLe.size % 2 == 0) { "Expected whole PCM16LE samples" }
         val count = pcm48kLe.size / 2
         if (count <= 0) return ByteArray(0)
         val inBuf = ByteBuffer.wrap(pcm48kLe).order(ByteOrder.LITTLE_ENDIAN)
@@ -149,7 +151,7 @@ class Pcm48To24Downsampler {
             for (t in TAPS.indices) {
                 acc += combined[i + t] * TAPS[t]
             }
-            outList[outCount++] = acc.roundToInt().coerceIn(-32768, 32767).toShort()
+            outList[outCount++] = round(acc).toInt().coerceIn(-32768, 32767).toShort()
             i += 2
         }
         parity = i - count

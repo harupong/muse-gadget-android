@@ -56,6 +56,18 @@ class MuseTurnTest {
         assertTrue(turn.remainingMs() <= 3000)
     }
 
+    @Test fun ignoredIdsEvictOldestWithoutBreakingALongLivedSubscription() {
+        val turn = MuseTurn(receipt)
+        for (i in 0..256) {
+            val foreign = event("delta.message_start", "r$i", "")
+            foreign.getJSONObject("payload").put("parent_message_id", "someone")
+            turn.feed(foreign)
+        }
+        turn.feed(event("delta.message_done", "r0", "oldest"))
+        turn.feed(event("delta.message_done", "assistant-msg-r256", "foreign"))
+        assertEquals("oldest", turn.finalText)
+    }
+
     @Test fun captionsTrimOnlyWidgetSeparators() {
         assertEquals("ab", caption("a[[hatch_widget:x]]b"))
         assertEquals("a b", caption("a  [[hatch_widget:x]] \t[[hatch_widget:y]] b"))

@@ -65,6 +65,28 @@ private class Interop {
         val p = request.getJSONObject("payload")
         return when (op) {
             "local_link" -> exerciseLink(p.getInt("port"))
+            "turns" -> {
+                val scope = ReplayScope()
+                val steps = p.getJSONArray("steps")
+                var turn = MuseTurn("side", ownsChat = true, replayScope = scope)
+                val snapshots = mutableListOf<JSONObject>()
+                for (i in 0 until steps.length()) {
+                    val step = steps.getJSONObject(i)
+                    fun receipt() = ChatReceipt(step.getString("ack"), "side", isThread = true)
+                    when (step.getString("op")) {
+                        "open" -> turn = MuseTurn("side", ownsChat = true, replayScope = scope)
+                        "event" -> turn.feed(step.getJSONObject("value"))
+                        "ack" -> turn.acknowledge(receipt(), step.optBoolean("follow_up"))
+                        "expect" -> turn.expectFollowUp()
+                        "retire" -> turn.retire()
+                        "idle" -> scope.observeIdle(step.getJSONObject("value"), "side")
+                        "stop" -> scope.retireRequest(receipt())
+                    }
+                    snapshots += result("replies" to turn.replies.map { listOf(it.messageId, it.text, it.done, it.bound) },
+                        "complete" to turn.complete(), "terminal" to (turn.terminalStatus != null))
+                }
+                result("states" to snapshots)
+            }
             "reply" -> {
                 val turn = MuseTurn(ChatReceipt("note", null))
                 val events = p.getJSONArray("events")
@@ -139,6 +161,15 @@ private class Interop {
                 result("rtp" to session.protectRtp(p.bytes("rtp")).b64(), "rtcp" to session.protectRtcp(p.bytes("rtcp")).b64(),
                     "stun" to packet.b64(), "id" to id.b64(), "join" to offer.payload.b64(), "sid" to offer.clientSessionId,
                     "transaction" to offer.transactionId, "key" to offer.srtpKey.b64())
+            }
+            "resample" -> {
+                val pcm = p.bytes("pcm")
+                val down = Pcm48To24Downsampler()
+                val up = Pcm24To48Upsampler()
+                val first = pcm.copyOfRange(0, 246)
+                val rest = pcm.copyOfRange(first.size, pcm.size)
+                result("down" to (down.feed(first) + down.feed(rest)).b64(),
+                    "up" to (up.feed(first) + up.feed(rest)).b64())
             }
             "voice" -> {
                 val gate = ReplyGate()

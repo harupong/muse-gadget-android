@@ -8,12 +8,17 @@ from websockets.sync.server import serve
 
 
 def verify_link(kt):
-    from musegadget.noise.envelope import ApplicationResponse, BodyChunk, Header, ServiceFrame
+    from musegadget.noise.envelope import ApplicationResponse, BodyChunk, Header, ResetCode, ServiceFrame
     from musegadget.noise.framing import NoiseFrameDecoder, encode_noise_frames
     from musegadget.noise.noise_xx import NoiseXXResponder
     from musegadget.noise.transport import decode_request_envelope, encode_response_envelope
 
+    from video_peer import VideoPeer
+    from chat_peer import ChatPeer
+    from avatar_peer import AvatarPeer
+
     completed = Future()
+    video = VideoPeer()
 
     def peer(ws):
         try:
@@ -28,8 +33,8 @@ def verify_link(kt):
                 for piece in encode_noise_frames(encode_response_envelope(frame)):
                     ws.send(tx.encrypt_with_ad(b"", piece))
 
-            def response(sid, data=b"", end=True):
-                send(ServiceFrame.response(sid, ApplicationResponse(status=200, body=data, end_body=end)))
+            def response(sid, data=b"", end=True, status=200):
+                send(ServiceFrame.response(sid, ApplicationResponse(status=status, body=data, end_body=end)))
 
             def chunk(sid, data, end=False):
                 send(ServiceFrame.body_chunk(sid, BodyChunk(data, end)))
@@ -38,8 +43,29 @@ def verify_link(kt):
                 raw = json.dumps(message).encode()
                 chunk(paths["/api/gadget/control"], len(raw).to_bytes(4, "little") + raw)
 
+            sound_cases = {
+                "sound.invalid": ("../x", "bad_params"),
+                "sound.missing": ("missing", "not_found"),
+                "sound.large": ("large", "too_large"),
+                "sound.chunk": ("chunk", "too_large"),
+                "sound.incomplete": ("incomplete", "download_failed"),
+                "sound.empty": ("empty", "empty"),
+                "sound.play": ("a b.mp3", None),
+                "sound.busy": ("never-requested", "busy"),
+            }
+            order = iter(sound_cases)
+
+            def play_next():
+                key = next(order, None)
+                if key:
+                    control({"method": "link.invoke", "id": key, "command": "sound.play",
+                             "params": {"path": sound_cases[key][0]}})
+
+            avatar = AvatarPeer(send, response)
+            chat = ChatPeer(response, chunk)
             paths = {}
             results = set()
+            resets = []
             tts = None
             while True:
                 raw = decoder.decode(rx.decrypt_with_ad(b"", ws.recv(timeout=8)))
@@ -55,43 +81,65 @@ def verify_link(kt):
                         response(sid, end=False)
                     elif path == "/api/gadget/me":
                         response(sid, b'{"result":{"muse_name":"Test"}}')
+                    elif path.startswith("/api/gadget/identity"):
+                        avatar.request(sid, req)
+                    elif path == "/fs/raw/missing":
+                        response(sid, status=404)
+                    elif path in ("/fs/raw/large", "/fs/raw/incomplete"):
+                        header = "bytes 0-3/524289" if path.endswith("large") else "bytes 0-3/100"
+                        send(ServiceFrame.response(sid, ApplicationResponse(status=206, body=b"test", end_body=True,
+                             headers=[Header("Content-Range", header)])))
+                    elif path == "/fs/raw/chunk":
+                        response(sid, data=bytes(524289))
+                    elif path == "/fs/raw/empty":
+                        response(sid)
                     elif path == "/fs/raw/a%20b.mp3":
                         assert Header("Range", "bytes=0-524287") in req.headers
                         send(ServiceFrame.response(sid, ApplicationResponse(status=206, body=b"test ",
                              headers=[Header("Content-Range", "bytes 0-9/10")])))
-                        chunk(sid, b"audio", True)
+                        control({"method": "link.invoke", "id": "downloading", "command": "sound.play",
+                                 "params": {"path": "not-downloaded"}})
+                    elif path == "/api/voice/tts-stream?message_id=r%201":
+                        tts = sid
+                    elif path.startswith(("/api/voice/tts-stream?", "/voice/tts-stream?")):
+                        chat.tts(sid, path)
+                    elif path.startswith("/voice/"):
+                        if path == "/voice/calls/media-endpoint":
+                            result = video.endpoint()
+                        elif path == "/voice/calls/join":
+                            result = video.admit(json.loads(req.body))
+                        else:
+                            assert path == "/voice/end-call"
+                            result = video.end(json.loads(req.body))
+                        response(sid, json.dumps({"ok": True, "result": result}).encode())
+                    elif path == "/test/ice-state":
+                        response(sid, status=200 if video.checking.is_set() else 202)
+                    elif path in ("/timeout", "/cancelled"):
+                        assert req.verb == "GET"
+                    elif path == "/unpair":
+                        assert len(video.ended) == 5
+                        assert not chat.uploads and chat.attachments == ["file", "file", "image", "image"]
+                        assert resets == [paths["/timeout"], paths["/cancelled"]]
+                        response(sid)
+                        notice = b'{"event":"link.unpaired"}'
+                        chunk(paths["/api/gadget/control"], len(notice).to_bytes(4, "little") + notice
+                              + (4 * 1024 * 1024 + 1).to_bytes(4, "little"))
+                        completed.set_result(True)
                     elif path == "/chat/subscribe":
                         assert req.verb == "POST"
                     elif path == "/chat/stream":
-                        assert json.loads(req.body) == {"message": "Hello", "session_id": "thread",
-                                                        "device_id": "gadget-123456", "output_modality": "voice"}
-                        events = [
-                            ("delta.message_start", {"reply_to_message_id": "note"}),
-                            ("delta.text_append", {"text": "draft"}),
-                            ("delta.message_done", {"display_text": "答え"}),
-                            ("task.status", {"status": "completed", "reply_to_message_id": "note"}),
-                        ]
-                        data = b"".join(json.dumps({"type": "event", "event": name, "payload": {
-                            "message_id": "r 1", "session_id": "thread", **payload}},
-                            ensure_ascii=False).encode() + b"\n" for name, payload in events)
-                        cut = data.index("答".encode()) + 1
-                        chunk(paths["/chat/subscribe"], data[:cut])
-                        response(sid, b'{"result":{"session_id":"thread","message_id":"note","is_thread":true}}')
-                        chunk(paths["/chat/subscribe"], data[cut:])
-                    elif path.startswith("/chat/history?session_id=thread&"):
-                        shared = {"session_id": "thread", "is_thread": True, "chat_context": {"device_id": "gadget-123456"},
-                                  "metadata": {"root_message_execution_id": "root"}}
-                        rows = [{"payload": dict(shared, role="user", message_id="note")},
-                                {"payload": dict(shared, role="assistant", message_id="r 1", status="completed",
-                                                 display_text_ready=True, display_text="答え [[hatch_widget:x]]")}]
-                        response(sid, json.dumps({"result": {"chat_events": rows}}).encode())
-                    elif path == "/api/voice/tts-stream?message_id=r%201":
-                        tts = sid
+                        chat.post(sid, req)
+                    elif path.startswith("/chat/history?"):
+                        chat.get_history(sid, req)
                     else:
                         raise AssertionError(path)
+                elif frame.kind == "reset" and sid in (paths.get("/timeout"), paths.get("/cancelled")):
+                    assert frame.value.code == ResetCode.CANCELLED
+                    resets.append(sid)
+                elif frame.kind == "body_chunk" and sid in chat.uploads:
+                    chat.upload(sid, frame.value)
                 elif frame.kind == "body_chunk" and sid == paths.get("/chat/subscribe"):
-                    assert json.loads(frame.value.data) == {"session_id": "thread"} and frame.value.end_body
-                    response(sid, end=False)
+                    chat.subscribe(sid, frame.value)
                 elif frame.kind == "body_chunk" and sid == paths["/api/gadget/control"]:
                     data = frame.value.data
                     assert int.from_bytes(data[:4], "little") == len(data) - 4
@@ -100,8 +148,9 @@ def verify_link(kt):
                         assert msg["params"]["commands_v2"]["test.echo"]["timeout_ms"] == 35000
                         assert msg["params"]["commands_v2"]["sound.play"]["timeout_ms"] == 60000
                         control({"id": msg["id"], "ok": True})
+                        play_next()
                         for command, args in [("test.echo", {"text": "ok", "unknown": 1}), ("device.guide", {}),
-                                              ("sound.play", {"path": "a b.mp3"}), ("file.read", {})]:
+                                              ("file.read", {})]:
                             control({"method": "link.invoke", "id": command, "command": command, "params": args})
                     elif msg["method"] == "link.error_report":
                         assert msg["report"]["consecutive_count"] == 1 and "crash" not in results
@@ -113,18 +162,24 @@ def verify_link(kt):
                             assert msg["payload"] == {"text": "ok"}
                         elif cmd == "device.guide":
                             assert msg["payload"]["capabilities"]["audio"]
-                        elif cmd == "sound.play":
-                            assert msg["payload"] == {"queued": True, "duration_ms": 42, "truncated": False, "bytes": 10}
+                        elif cmd == "downloading":
+                            assert not msg["ok"] and msg["error"]["code"] == "busy"
+                            chunk(paths["/fs/raw/a%20b.mp3"], b"audio", True)
+                        elif cmd in sound_cases:
+                            if cmd == "sound.play":
+                                assert msg["payload"] == {"queued": True, "duration_ms": 42,
+                                                          "truncated": False, "bytes": 10}
+                            else:
+                                assert not msg["ok"] and msg["error"]["code"] == sound_cases[cmd][1], msg
+                                assert msg["error"]["message"]
+                            play_next()
                         else:
                             assert cmd == "file.read" and not msg["ok"]
                         results.add(cmd)
-                if tts and len(results) == 5:
+                if tts and len(results) == 5 + len(sound_cases):
                     response(tts, b"MP", False)
                     chunk(tts, b"3", True)
-                    completed.set_result(True)
-                    for _ in ws:
-                        pass
-                    return
+                    tts = None
         except Exception as exc:
             if not completed.done():
                 completed.set_exception(exc)
@@ -140,8 +195,14 @@ def verify_link(kt):
                     raise completed.exception()
                 raise
             completed.result(timeout=5)
+            assert len(video.ended) == 5
             assert actual == {"reply": "答え", "tts": "MP3"}, actual
         finally:
             server.shutdown()
             thread.join(timeout=5)
+    print("PASS: avatar retains cached files/revision across six bad transfers and accepts exactly 8 MiB")
+    print("PASS: sound.play transfers and typed errors, no second download while preparing or playing")
+    print("PASS: main chat, 404 creation, concurrent history, empty/failed/stale replies, chunked WAV/image uploads and TTS fallback")
+    print("PASS: RTC hangup/cancel/BYE/silence timer/ICE cancellation closed media and acknowledged five end-call requests")
+    print("PASS: timeout/cancel stream resets and unpair preceding a malformed control frame")
     print("PASS: Link registration, crash, guide, commands, sound, chat subscription/history and TTS over Noise")

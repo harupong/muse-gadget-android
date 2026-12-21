@@ -13,7 +13,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.selects.select
 import jp.nuits.muse.protocol.LinkSession
 import jp.nuits.muse.protocol.NoiseHeader
 import jp.nuits.muse.protocol.RealtimeVoiceCall
@@ -107,6 +110,7 @@ class RtcMediaSession(
     private val username = "${answer.serverUfrag}:${offer.clientUfrag}"
     private val tieBreaker = rng.nextLong()
     private val paths = CopyOnWriteArrayList<MediaPath>()
+    private val connecting = CopyOnWriteArrayList<Socket>()
     private val pendingLock = Any()
     private val pendingChecks = LinkedHashMap<String, Pair<MediaPath, Long>>()
 
@@ -174,12 +178,11 @@ class RtcMediaSession(
         }
 
         val winner = selected
+        closeConnecting()
         for (p in paths) {
             if (p !== winner) p.close()
         }
-        paths.clear()
         if (winner != null) {
-            paths.add(winner)
             transportName = winner.kind
             val now = System.currentTimeMillis()
             lastMediaMs.set(now)
@@ -211,11 +214,8 @@ class RtcMediaSession(
                 closeFn = { s.close() },
             )
             path = candidatePath
-            if (selected != null || closed.get()) {
-                candidatePath.close()
-                return
-            }
             paths.add(candidatePath)
+            if (closed.get() || selected?.let { it !== candidatePath } == true) return
             sendCheck(candidatePath, nominate = false)
             val buf = ByteArray(4096)
             val pkt = DatagramPacket(buf, buf.size)
@@ -235,6 +235,7 @@ class RtcMediaSession(
                 lost.complete(Unit)
             }
         } finally {
+            if (path != null) paths.remove(path)
             try {
                 sock?.close()
             } catch (_: Exception) {
@@ -248,8 +249,15 @@ class RtcMediaSession(
         var path: MediaPath? = null
         try {
             sock = Socket()
-            sock.tcpNoDelay = true
-            sock.connect(InetSocketAddress(addr, port), 5000)
+            // A blocking Socket.connect is not interrupted by cancelling its coroutine.
+            connecting.add(sock)
+            try {
+                if (closed.get() || selected != null) return
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(addr, port), 5000)
+            } finally {
+                connecting.remove(sock)
+            }
             sock.soTimeout = 5000
             val s = sock
             val outStream = DataOutputStream(s.getOutputStream())
@@ -266,11 +274,8 @@ class RtcMediaSession(
                 closeFn = { s.close() },
             )
             path = candidatePath
-            if (selected != null || closed.get()) {
-                candidatePath.close()
-                return
-            }
             paths.add(candidatePath)
+            if (closed.get() || selected?.let { it !== candidatePath } == true) return
             sendCheck(candidatePath, nominate = false)
             while (!closed.get() && !s.isClosed) {
                 try {
@@ -290,9 +295,19 @@ class RtcMediaSession(
                 lost.complete(Unit)
             }
         } finally {
+            if (path != null) paths.remove(path)
             try {
                 sock?.close()
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun closeConnecting() {
+        for (socket in connecting) {
+            try {
+                socket.close()
+            } catch (_: IOException) {
             }
         }
     }
@@ -340,7 +355,7 @@ class RtcMediaSession(
                 }
                 if (selected == null) {
                     synchronized(this) {
-                        if (selected == null) {
+                        if (!closed.get() && selected == null) {
                             selected = path
                             connected.complete(path.kind)
                         }
@@ -434,6 +449,7 @@ class RtcMediaSession(
         if (!closed.compareAndSet(false, true)) return
         for (j in workerJobs) j.cancel()
         workerJobs.clear()
+        closeConnecting()
         for (p in paths) p.close()
         paths.clear()
         selected = null
@@ -555,144 +571,28 @@ class RealtimeVideoCall(
         val startedMono = System.currentTimeMillis()
         try {
             return coroutineScope {
-                val (epStatus, epBody) = session.request("GET", "/voice/calls/media-endpoint")
-                val endpoint = parseOkResult(epStatus, epBody, "media endpoint")
-                val host = endpoint.optString("host", "")
-                val port = endpoint.optInt("port", 0)
-                val vip = endpoint.optString("vip_type", "")
-                val vipCode = RtcJoin.ENDPOINT_TYPES[vip]
-                if (host.isEmpty() || port !in 1..65535 || vipCode == null) {
-                    throw IOException("Invalid media endpoint ($host:$port $vip)")
-                }
-
-                val offer = RtcJoin.buildJoin(
-                    threadId = threadId,
-                    edgeHost = host,
-                    edgePort = port,
-                    vipType = vipCode,
-                    video = true,
-                )
-                val joinBody = JSONObject()
-                    .put("payload_b64", Base64.getEncoder().encodeToString(offer.payload))
-                    .put("call_id", callId)
-                    .put("call_media_type", "video")
-                    .put("device_id", deviceId)
-                    .put("proactive_greeting_enabled", false)
-                    .put("enable_media_to_cosmos", endpoint.optBoolean("enable_media_to_cosmos", false))
-                if (!threadId.isNullOrEmpty()) {
-                    joinBody.put("thread_id", threadId)
-                }
-
-                admissionSent = true
-                val (jStatus, jBody) = session.request(
-                    method = "POST",
-                    path = "/voice/calls/join",
-                    body = joinBody.toString().toByteArray(Charsets.UTF_8),
-                    headers = listOf(NoiseHeader("Content-Type", "application/json")),
-                )
-                val joined = parseOkResult(jStatus, jBody, "call join")
-                val ansB64 = joined.optString("payload_b64", "")
-                if (ansB64.isEmpty()) throw IOException("VM admitted no media for video call")
-                val answer = RtcJoin.parseJoinResponse(Base64.getDecoder().decode(ansB64))
-
-                val rtc = RtcMediaSession(
-                    offer = offer,
-                    answer = answer,
-                    host = host,
-                    port = port,
-                    onAudio48k = { pcm48 -> onInboundAudio48k(pcm48) },
-                    onVideoUnit = { unit, dims ->
-                        videoSink.writeUnit(unit, dims)
-                        if (dims != null) {
-                            onEvent(VideoCallEvent.VideoFrame(dims.first, dims.second))
-                        }
-                        if (videoSink.needsKeyframe) {
-                            media?.requestKeyframe()
-                        } else if (!videoStarted) {
-                            videoStarted = true
-                            launch {
-                                delay(1000L)
-                                media?.requestKeyframe()
-                            }
-                        }
-                    },
-                )
-                media = rtc
-                val transport = rtc.connect(this, timeoutMs = 15_000L)
-                onEvent(VideoCallEvent.Connected(transport))
-
-                val done = CompletableDeferred<String>()
-                val inputJob = launch(Dispatchers.IO) {
+                val active = async(Dispatchers.IO) {
                     try {
-                        runInputLoop(source, rtc)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        done.complete("input_error")
+                        runMedia(source, sink, startedMono)
+                    } finally {
+                        // Closing sockets unblocks receive/read before this scope joins its children.
+                        coroutineContext.cancelChildren()
+                        media?.close()
+                        media = null
                     }
                 }
-                val playJob = launch(Dispatchers.IO) {
-                    try {
-                        runPlayLoop(sink)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        done.complete("playback_error")
+                try {
+                    select {
+                        hangupRequested.onAwait { it }
+                        active.onAwait { it }
                     }
+                } finally {
+                    active.cancel()
                 }
-                val watchJob = launch(Dispatchers.IO) {
-                    val mediaLimitMs = (mediaTimeoutSec * 1000).toLong()
-                    val overallLimitMs = (overallTimeoutSec * 1000).toLong()
-                    while (isActive) {
-                        if (!session.isOwned()) {
-                            done.complete("unpaired")
-                            return@launch
-                        }
-                        if (rtc.remoteBye.isCompleted) {
-                            done.complete("remote_end")
-                            return@launch
-                        }
-                        val now = System.currentTimeMillis()
-                        if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaLimitMs) {
-                            done.complete("media_lost")
-                            return@launch
-                        }
-                        if (now - startedMono >= overallLimitMs) {
-                            done.complete("overall_timeout")
-                            return@launch
-                        }
-                        val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.any { it.second } }
-                        if (silenceTimer.expired(playing)) {
-                            done.complete("idle_timeout")
-                            return@launch
-                        }
-                        delay(100L)
-                    }
-                }
-                val hangupJob = launch {
-                    done.complete(hangupRequested.await())
-                }
-
-                val reason = done.await()
-                inputJob.cancel()
-                playJob.cancel()
-                watchJob.cancel()
-                hangupJob.cancel()
-                withTimeoutOrNull(400L) {
-                    inputJob.join()
-                    playJob.join()
-                    watchJob.join()
-                    hangupJob.join()
-                }
-                reason
             }
         } finally {
             withContext(NonCancellable) {
-                try {
-                    media?.close()
-                } catch (_: Exception) {
-                }
-                media = null
+                sinkRef = null
                 synchronized(playbackLock) {
                     playbackQueue.clear()
                     playbackBytes = 0
@@ -738,6 +638,128 @@ class RealtimeVideoCall(
         }
     }
 
+    private suspend fun CoroutineScope.runMedia(
+        source: VoicePcmSource,
+        sink: VoicePcmSink,
+        startedMono: Long,
+    ): String {
+        val (epStatus, epBody) = session.request("GET", "/voice/calls/media-endpoint")
+        val endpoint = parseOkResult(epStatus, epBody, "media endpoint")
+        val host = endpoint.optString("host", "")
+        val port = endpoint.optInt("port", 0)
+        val vip = endpoint.optString("vip_type", "")
+        val vipCode = RtcJoin.ENDPOINT_TYPES[vip]
+        if (host.isEmpty() || port !in 1..65535 || vipCode == null) {
+            throw IOException("Invalid media endpoint ($host:$port $vip)")
+        }
+
+        val offer = RtcJoin.buildJoin(
+            threadId = threadId,
+            edgeHost = host,
+            edgePort = port,
+            vipType = vipCode,
+            video = true,
+        )
+        val joinBody = JSONObject()
+            .put("payload_b64", Base64.getEncoder().encodeToString(offer.payload))
+            .put("call_id", callId)
+            .put("call_media_type", "video")
+            .put("device_id", deviceId)
+            .put("proactive_greeting_enabled", false)
+            .put("enable_media_to_cosmos", endpoint.optBoolean("enable_media_to_cosmos", false))
+        if (!threadId.isNullOrEmpty()) {
+            joinBody.put("thread_id", threadId)
+        }
+
+        admissionSent = true
+        val (jStatus, jBody) = session.request(
+            method = "POST",
+            path = "/voice/calls/join",
+            body = joinBody.toString().toByteArray(Charsets.UTF_8),
+            headers = listOf(NoiseHeader("Content-Type", "application/json")),
+        )
+        val joined = parseOkResult(jStatus, jBody, "call join")
+        val ansB64 = joined.optString("payload_b64", "")
+        if (ansB64.isEmpty()) throw IOException("VM admitted no media for video call")
+        val answer = RtcJoin.parseJoinResponse(Base64.getDecoder().decode(ansB64))
+
+        val rtc = RtcMediaSession(
+            offer = offer,
+            answer = answer,
+            host = host,
+            port = port,
+            onAudio48k = { pcm48 -> onInboundAudio48k(pcm48) },
+            onVideoUnit = { unit, dims ->
+                videoSink.writeUnit(unit, dims)
+                if (dims != null) {
+                    onEvent(VideoCallEvent.VideoFrame(dims.first, dims.second))
+                }
+                if (videoSink.needsKeyframe) {
+                    media?.requestKeyframe()
+                } else if (!videoStarted) {
+                    videoStarted = true
+                    launch {
+                        delay(1000L)
+                        media?.requestKeyframe()
+                    }
+                }
+            },
+        )
+        media = rtc
+        val transport = rtc.connect(this, timeoutMs = 15_000L)
+        onEvent(VideoCallEvent.Connected(transport))
+
+        val done = CompletableDeferred<String>()
+        launch(Dispatchers.IO) {
+            try {
+                runInputLoop(source, rtc)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                done.complete("input_error")
+            }
+        }
+        launch(Dispatchers.IO) {
+            try {
+                runPlayLoop(sink)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                done.complete("playback_error")
+            }
+        }
+        launch(Dispatchers.IO) {
+            val mediaLimitMs = (mediaTimeoutSec * 1000).toLong()
+            val overallLimitMs = (overallTimeoutSec * 1000).toLong()
+            while (isActive) {
+                if (!session.isOwned()) {
+                    done.complete("unpaired")
+                    return@launch
+                }
+                if (rtc.remoteBye.isCompleted) {
+                    done.complete("remote_end")
+                    return@launch
+                }
+                val now = System.currentTimeMillis()
+                if (rtc.lost.isCompleted || now - rtc.lastMediaMs.get() > mediaLimitMs) {
+                    done.complete("media_lost")
+                    return@launch
+                }
+                if (now - startedMono >= overallLimitMs) {
+                    done.complete("overall_timeout")
+                    return@launch
+                }
+                val playing = now < playingUntilMs || synchronized(playbackLock) { playbackQueue.any { it.second } }
+                if (silenceTimer.expired(playing)) {
+                    done.complete("idle_timeout")
+                    return@launch
+                }
+                delay(100L)
+            }
+        }
+        return done.await()
+    }
+
     private fun onInboundAudio48k(pcm48: ByteArray) {
         val pcm24 = downsampler.feed(pcm48)
         var offset = 0
@@ -759,7 +781,7 @@ class RealtimeVideoCall(
 
     private suspend fun runPlayLoop(sink: VoicePcmSink) {
         var reportedSpeaking = false
-        while (true) {
+        while (currentCoroutineContext().isActive) {
             val peeked = synchronized(playbackLock) {
                 playbackQueue.peekFirst()
             }
@@ -808,7 +830,7 @@ class RealtimeVideoCall(
         var deadline = System.currentTimeMillis()
         val activity = SpeechActivity(20L)
 
-        while (true) {
+        while (currentCoroutineContext().isActive) {
             val pcm24 = source.nextFrame() ?: break
             val pcm48 = upsampler.feed(pcm24)
             pending.write(pcm48)

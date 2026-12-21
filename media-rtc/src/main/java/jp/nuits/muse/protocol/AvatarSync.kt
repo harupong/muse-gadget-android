@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -29,7 +30,7 @@ object AvatarSync {
     private const val TAG = "MuseAvatar"
     private const val IDENTITY_PATH = "/api/gadget/identity"
     private const val AVATAR_PREFIX = "/api/gadget/identity/avatar?"
-    private const val RANGE_CHUNK_BYTES = 262_144 // 256 KiB per Range request (< 1 MiB Noise buffer cap)
+    private const val RANGE_CHUNK_BYTES = 262_144
     private const val MAX_STILL_BYTES = 4 * 1024 * 1024
     private const val MAX_CLIP_BYTES = 8 * 1024 * 1024
     private val versionSeq = AtomicLong(0L)
@@ -168,53 +169,77 @@ object AvatarSync {
         add(NoiseHeader("x-app-id", "musegadget"))
     }
 
+    private val rangeHeader = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+
     private suspend fun downloadAvatarFile(
         session: LinkSession,
         path: String,
         maxBytes: Int,
     ): ByteArray? {
         val out = ByteArrayOutputStream()
-        var offset = 0
+        var total: Int? = null
+        var etag: String? = null
         var pendingRetries = 0
-        while (offset < maxBytes) {
-            val end = (offset + RANGE_CHUNK_BYTES - 1).coerceAtMost(maxBytes - 1)
+        while (out.size() < maxBytes) {
+            val offset = out.size()
+            val end = minOf(offset + RANGE_CHUNK_BYTES, total ?: maxBytes) - 1
             val headers = gadgetHeaders(listOf(NoiseHeader("Range", "bytes=$offset-$end")))
-            val (status, body) = try {
-                session.request("GET", path, ByteArray(0), headers, NoiseServiceType.GADGET, 20_000L)
+            val status = try {
+                withTimeoutOrNull(20_000L) {
+                    val stream = session.openStreamRequest("GET", path, headers, NoiseServiceType.GADGET, maxBytes)
+                    try {
+                        stream.halfClose()
+                        val code = stream.awaitStatus()
+                        if (code != 200 && code != 206) return@withTimeoutOrNull code
+                        fun header(name: String) = stream.responseHeaders.singleOrNull { it.key.equals(name, true) }
+                            ?.value?.trim()
+                        val expected = if (code == 206) {
+                            val range = rangeHeader.matchEntire(header("Content-Range").orEmpty())?.groupValues
+                                ?: return@withTimeoutOrNull null
+                            val size = range[3].toIntOrNull() ?: return@withTimeoutOrNull null
+                            val last = minOf(end, size - 1)
+                            if (size !in (offset + 1)..maxBytes || (total != null && size != total) ||
+                                range[1].toIntOrNull() != offset || range[2].toIntOrNull() != last)
+                                return@withTimeoutOrNull null
+                            val tag = header("ETag")
+                            if (offset == 0) etag = tag
+                            if (etag != null && etag != tag) return@withTimeoutOrNull null
+                            total = size
+                            last - offset + 1
+                        } else {
+                            if (offset != 0) return@withTimeoutOrNull null
+                            null
+                        }
+                        val length = header("Content-Length")
+                        while (true) {
+                            val chunk = stream.readChunk() ?: break
+                            if (out.size() - offset + chunk.size > (expected ?: maxBytes)) return@withTimeoutOrNull null
+                            out.write(chunk)
+                        }
+                        val received = out.size() - offset
+                        if (received == 0 || (expected != null && received != expected) ||
+                            (length != null && length.toIntOrNull() != received)) return@withTimeoutOrNull null
+                        code
+                    } finally {
+                        stream.close()
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Avatar chunk failed ($path @ $offset): ${e.message}")
+            } catch (_: Exception) {
                 return null
             }
             when (status) {
-                200 -> {
-                    if (body.isEmpty() || body.size > maxBytes) return null
-                    return body
-                }
-                206 -> {
-                    if (body.isEmpty()) break
-                    out.write(body)
-                    offset += body.size
-                    if (body.size < RANGE_CHUNK_BYTES) break
-                }
-                416 -> {
-                    if (offset > 0) break
-                    return null
-                }
+                200 -> return out.toByteArray()
+                206 -> if (out.size() == total) return out.toByteArray()
                 202 -> {
-                    if (pendingRetries >= 2) return null
-                    pendingRetries += 1
+                    if (pendingRetries++ >= 2) return null
                     delay(4000L)
                 }
-                else -> {
-                    Log.w(TAG, "Avatar download HTTP $status for $path")
-                    return null
-                }
+                else -> return null
             }
         }
-        val bytes = out.toByteArray()
-        return if (bytes.isNotEmpty()) bytes else null
+        return null
     }
 
     private fun writeAtomic(dest: File, data: ByteArray) {

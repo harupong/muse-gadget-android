@@ -57,6 +57,23 @@ class CommandsTest {
         }
     }
 
+    @Test fun explicitErrorsCarryOnlyTheirPublicDetailsAndRespectTheWireBudget() = runBlocking {
+        val dispatcher = CommandDispatcher(device, listOf(
+            Command("a.busy", "busy") {
+                throw CommandFailure("busy", "wait", JSONObject().put("retry_ms", 750))
+            },
+            Command("a.large", "large") { throw CommandFailure("busy", "あ".repeat(34_000)) },
+        ), "id")
+        val response = dispatcher.dispatch("i", "a.busy", JSONObject()) { true }!!
+        assertFalse(response.getBoolean("ok"))
+        assertEquals("busy", response.getJSONObject("error").getString("code"))
+        assertEquals("wait", response.getJSONObject("error").getString("message"))
+        assertEquals(750, response.getJSONObject("payload").getInt("retry_ms"))
+        val large = dispatcher.dispatch("i", "a.large", JSONObject()) { true }!!
+        assertEquals("failed", large.getJSONObject("error").getString("code"))
+        assertTrue(ControlFraming.encodeMessage(large).size <= 96 * 1024)
+    }
+
     @Test fun cancelsTimeoutAndBoundsEncodedOutput() = runBlocking {
         var cancelled = false
         val dispatcher = CommandDispatcher(device, listOf(
@@ -71,7 +88,8 @@ class CommandsTest {
             val r = dispatcher.dispatch("i", name, JSONObject()) { true }!!
             assertEquals("link.result", r.getString("method"))
             assertFalse(r.getBoolean("ok"))
-            assertFalse(r.getString("error").contains("secret"))
+            assertFalse(r.toString().contains("secret"))
+            assertEquals(if (name == "a.sleep") "timeout" else "failed", r.getJSONObject("error").getString("code"))
         }
         assertTrue(cancelled)
         assertNull(dispatcher.dispatch("x".repeat(MAX_CONTROL_BYTES), "a.throw", JSONObject()) { true })

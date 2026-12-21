@@ -5,9 +5,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -471,8 +474,12 @@ object ControlFraming {
 
     class Decoder {
         private val buf = ByteArrayOutputStream()
+        private var error: IllegalArgumentException? = null
+
+        fun check() { error?.let { throw it } }
 
         fun feed(chunk: ByteArray): List<JSONObject> {
+            check()
             buf.write(chunk)
             val all = buf.toByteArray()
             var offset = 0
@@ -481,7 +488,9 @@ object ControlFraming {
                 val len = ByteBuffer.wrap(all, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int
                 if (len < 0 || len > MAX_INBOUND_MESSAGE) {
                     buf.reset()
-                    throw IllegalArgumentException("Control message too large: $len")
+                    error = IllegalArgumentException("Control message too large: $len")
+                    if (result.isEmpty()) check()
+                    return result
                 }
                 if (all.size - offset < 4 + len) break
                 offset += 4
@@ -503,6 +512,8 @@ object ControlFraming {
     }
 }
 
+class ResponseSizeException internal constructor() : IOException("Response stream byte limit exceeded")
+
 class DuplexNoiseStream internal constructor(
     private val session: LinkSession,
     val streamId: Long,
@@ -519,9 +530,10 @@ class DuplexNoiseStream internal constructor(
 
     private fun enqueue(bytes: ByteArray) {
         if (bytes.isEmpty()) return
-        if (buffered.addAndGet(bytes.size) > maxBufferBytes || chunks.trySend(bytes).isFailure) {
+        val tooLarge = buffered.addAndGet(bytes.size) > maxBufferBytes
+        if (tooLarge || chunks.trySend(bytes).isFailure) {
             buffered.addAndGet(-bytes.size)
-            fail(IOException("Response stream buffer full"))
+            fail(if (tooLarge) ResponseSizeException() else IOException("Response stream buffer full"))
         }
     }
 
@@ -556,16 +568,22 @@ class DuplexNoiseStream internal constructor(
         chunks.close(err)
     }
 
+    /** Await the HTTP status including non-2xx responses, leaving the body to the caller. */
+    suspend fun awaitStatus(): Int = responseReady.await()
+
     suspend fun waitResponse(): Int {
-        val status = responseReady.await()
+        val status = awaitStatus()
         if (status !in 200..299) {
             throw IOException("Request refused: HTTP $status")
         }
         return status
     }
 
-    suspend fun readChunk(): ByteArray? {
-        val result = chunks.receiveCatching()
+    suspend fun readChunk(): ByteArray? = takeChunk(chunks.receiveCatching())
+
+    internal val onChunk get() = chunks.onReceiveCatching
+
+    internal fun takeChunk(result: ChannelResult<ByteArray>): ByteArray? {
         if (result.isClosed) {
             result.exceptionOrNull()?.let { throw it }
             return null
@@ -588,12 +606,10 @@ class DuplexNoiseStream internal constructor(
 
     suspend fun close() {
         if (closed.compareAndSet(false, true)) {
+            responseReady.completeExceptionally(IOException("Stream closed"))
             chunks.close()
-            try {
-                session.sendStreamReset(streamId, service, "client closed stream")
-            } catch (_: Exception) {
-            }
             session.removeStream(streamId)
+            session.resetStream(streamId, service)
         }
     }
 }
@@ -616,12 +632,16 @@ class LinkSession(
 ) {
     companion object {
         private val nextSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
+        private const val MAX_INLINE_REQUEST_BYTES = 64 * 1024
+        private const val REQUEST_CHUNK_BYTES = 16 * 1024
     }
 
     internal val sessionSeq: Long = nextSessionSeq.incrementAndGet()
+    private val started = AtomicBoolean()
     private val sendMutex = Mutex()
+    private val chatWaits = mutableMapOf<String?, ChatWait>()
     private val wsEvents = Channel<Any>(capacity = 256)
-    private var ws: WebSocket? = null
+    @Volatile private var ws: WebSocket? = null
     private lateinit var transport: NoiseTransport
     private val transportReady = CompletableDeferred<Unit>()
     private val streams = java.util.concurrent.ConcurrentHashMap<Long, DuplexNoiseStream>()
@@ -645,6 +665,25 @@ class LinkSession(
 
     val isReadyAndOpen: Boolean
         get() = transportActive && transportReady.isCompleted && !transportReady.isCancelled && isOwned()
+
+    private class ChatWait {
+        val mutex = Mutex()
+        var users = 0
+    }
+
+    // Parentless answers cannot be attributed to two outstanding sends on the same chat.
+    internal suspend fun withChatLock(sessionId: String?, action: suspend () -> List<ChatReply>): List<ChatReply> {
+        val wait = synchronized(chatWaits) {
+            chatWaits.getOrPut(sessionId, ::ChatWait).also { it.users++ }
+        }
+        try {
+            return wait.mutex.withLock { action() }
+        } finally {
+            synchronized(chatWaits) {
+                if (--wait.users == 0) chatWaits.remove(sessionId)
+            }
+        }
+    }
 
     private class BufferedCall {
         var status = 0
@@ -677,6 +716,7 @@ class LinkSession(
     }
 
     suspend fun run(stopSignal: CompletableDeferred<Unit>): LinkOutcome {
+        check(started.compareAndSet(false, true)) { "LinkSession is single-use" }
         var socket: WebSocket? = null
 
         try {
@@ -848,12 +888,14 @@ class LinkSession(
             if (!transportReady.isCompleted) transportReady.completeExceptionally(err)
             scope.cancel()
             wsEvents.close()
-            for (s in streams.values) s.fail(err)
-            streams.clear()
-            for (b in bufferedRequests.values) b.done.completeExceptionally(err)
-            bufferedRequests.clear()
-            val s = socket ?: ws
-            ws = null
+            val s = withContext(NonCancellable) {
+                sendMutex.withLock {
+                    val active = socket ?: ws
+                    ws = null
+                    failRequests(err)
+                    active
+                }
+            }
             if (s != null) {
                 try {
                     if (!s.close(1000, null)) {
@@ -873,16 +915,17 @@ class LinkSession(
     private class UnpairedSignal : Exception()
 
     private suspend fun openControlStream() {
-        val enc = sendEncryptedFrames {
-            transport.startStreamRequest("POST", "/api/gadget/control", NoiseServiceType.GADGET)
+        sendEncrypted {
+            val enc = transport.startStreamRequest("POST", "/api/gadget/control", NoiseServiceType.GADGET)
+            controlStreamId = enc.streamId
+            enc.frames
         }
-        controlStreamId = enc.streamId
         registerReqId = UUID.randomUUID().toString()
         dispatcher = CommandDispatcher(device, commands(), registerReqId)
         if (dispatcher.omitted.isNotEmpty()) onCommandsOmitted(dispatcher.omitted)
         val regMsg = dispatcher.registration
         val payload = ControlFraming.encodeMessage(regMsg)
-        sendEncryptedList {
+        sendEncrypted {
             transport.encryptBodyChunk(controlStreamId, payload, NoiseServiceType.GADGET, endBody = false)
         }
     }
@@ -991,11 +1034,12 @@ class LinkSession(
                 }
             }
         }
+        controlDecoder.check()
     }
 
     private suspend fun sendControl(message: JSONObject) {
         val encoded = ControlFraming.encodeMessage(message)
-        sendEncryptedList {
+        sendEncrypted {
             transport.encryptBodyChunk(controlStreamId, encoded, NoiseServiceType.GADGET, endBody = false)
         }
     }
@@ -1027,18 +1071,28 @@ class LinkSession(
         timeoutMs: Long = 30_000L,
     ): Pair<Int, ByteArray> {
         val call = BufferedCall()
+        val upload = body.size > MAX_INLINE_REQUEST_BYTES
         var sid = 0L
         try {
-            val enc = sendEncryptedFrames {
-                val e = transport.encryptHttpRequest(method, path, body, service, headers)
-                sid = e.streamId
+            sendEncrypted {
+                val enc = if (upload) transport.startStreamRequest(method, path, service, headers)
+                    else transport.encryptHttpRequest(method, path, body, service, headers)
+                sid = enc.streamId
                 bufferedRequests[sid] = call
-                e
+                enc.frames
             }
-            sid = enc.streamId
+            // Service body chunks are independent of the fragmentation of an encrypted Noise frame.
+            if (upload) {
+                for (start in body.indices step REQUEST_CHUNK_BYTES) {
+                    currentCoroutineContext().ensureActive()
+                    if (call.done.isCompleted) break
+                    val end = minOf(start + REQUEST_CHUNK_BYTES, body.size)
+                    sendStreamChunk(sid, body.copyOfRange(start, end), service, end == body.size, null)
+                }
+            }
             return withTimeout(timeoutMs) { call.done.await() }
         } finally {
-            if (sid != 0L) bufferedRequests.remove(sid)
+            if (sid != 0L && bufferedRequests.remove(sid, call)) resetStream(sid, service)
         }
     }
 
@@ -1051,12 +1105,12 @@ class LinkSession(
     ): DuplexNoiseStream {
         require(maxBufferBytes > 0)
         var stream: DuplexNoiseStream? = null
-        sendEncryptedFrames {
+        sendEncrypted {
             val enc = transport.startStreamRequest(method, path, service, headers)
             val s = DuplexNoiseStream(this, enc.streamId, service, maxBufferBytes)
             streams[enc.streamId] = s
             stream = s
-            enc
+            enc.frames
         }
         return stream!!
     }
@@ -1068,14 +1122,18 @@ class LinkSession(
         endBody: Boolean,
         beforeEncryptCheck: (() -> Unit)?,
     ) {
-        sendEncryptedList(beforeEncryptCheck) {
+        sendEncrypted(beforeEncryptCheck) {
             transport.encryptBodyChunk(streamId, data, service, endBody)
         }
     }
 
-    internal suspend fun sendStreamReset(streamId: Long, service: NoiseServiceType, reason: String) {
-        sendEncryptedList {
-            transport.encryptReset(streamId, service, reason)
+    internal suspend fun resetStream(streamId: Long, service: NoiseServiceType) {
+        withContext(NonCancellable) {
+            try {
+                sendEncrypted { transport.encryptReset(streamId, service, "consumer closed") }
+            } catch (_: Exception) {
+                // A failed reset already aborts the transport. Preserve the original cancellation or timeout.
+            }
         }
     }
 
@@ -1083,28 +1141,32 @@ class LinkSession(
         streams.remove(streamId)
     }
 
-    private suspend fun sendEncryptedFrames(
-        build: () -> NoiseTransport.EncryptedFrames,
-    ): NoiseTransport.EncryptedFrames = sendMutex.withLock {
-        if (!isOwned()) throw IOException("Pairing no longer owned")
-        val socket = ws ?: throw IOException("WebSocket not connected")
-        val enc = build()
-        for (f in enc.frames) {
-            if (!socket.send(f.toByteString())) throw IOException("WebSocket send failed")
-        }
-        enc
+    private fun failRequests(error: IOException) {
+        for (stream in streams.values) stream.fail(error)
+        streams.clear()
+        for (call in bufferedRequests.values) call.done.completeExceptionally(error)
+        bufferedRequests.clear()
     }
 
-    private suspend fun sendEncryptedList(
+    private suspend fun sendEncrypted(
         beforeEncryptCheck: (() -> Unit)? = null,
         build: () -> List<ByteArray>,
     ) = sendMutex.withLock {
+        val socket = ws ?: throw IOException("WebSocket not connected")
         if (!isOwned()) throw IOException("Pairing no longer owned")
         beforeEncryptCheck?.invoke()
-        val socket = ws ?: throw IOException("WebSocket not connected")
-        val frames = build()
-        for (f in frames) {
-            if (!socket.send(f.toByteString())) throw IOException("WebSocket send failed")
+        // Once encryption has begun, even a partially queued batch consumes nonces.
+        try {
+            for (frame in build()) {
+                if (!socket.send(frame.toByteString())) throw IOException("WebSocket send failed")
+            }
+        } catch (failure: Throwable) {
+            transportActive = false
+            ws = null
+            wsEvents.cancel()
+            failRequests(IOException("Noise send failed", failure))
+            socket.cancel()
+            throw failure
         }
     }
 }

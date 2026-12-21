@@ -24,6 +24,13 @@ enum class JsonType {
 
 data class Parameter(val type: JsonType, val description: String)
 
+/** A command refusal safe to send to Muse. Arbitrary exception text never goes on the wire. */
+class CommandFailure(
+    val code: String,
+    override val message: String,
+    val payload: JSONObject? = null,
+) : Exception(message)
+
 class Command(
     val name: String,
     private val description: String,
@@ -57,24 +64,28 @@ class Command(
         for ((key, param) in required + optional) {
             if (!args.has(key) && key !in required) continue
             val value = args.opt(key)
-            if (!param.type.accepts(value)) return failure("$key must be ${param.type.name.lowercase()}")
+            if (!param.type.accepts(value)) return failure("invalid_params", "$key must be ${param.type.name.lowercase()}")
             clean.put(key, value)
         }
         return try {
             val output = withTimeoutOrNull(timeoutMs) {
                 handler(clean).also { currentCoroutineContext().ensureActive() }
-            } ?: return failure("command timed out")
+            } ?: return failure("timeout", "command timed out")
             JSONObject().put("ok", true).put("payload", output)
+        } catch (e: CommandFailure) {
+            failure(e.code, e.message, e.payload)
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
-            failure("command cancelled")
+            failure("cancelled", "command cancelled")
         } catch (_: Exception) {
-            failure("command failed")
+            failure("failed", "command failed")
         }
     }
 }
 
-private fun failure(message: String) = JSONObject().put("ok", false).put("error", message)
+private fun failure(code: String, message: String, payload: JSONObject? = null) =
+    JSONObject().put("ok", false).put("error", JSONObject().put("code", code).put("message", message))
+        .put("payload", payload)
 
 internal const val MAX_CONTROL_BYTES = 256 * 1024
 
@@ -110,18 +121,18 @@ internal class CommandDispatcher(
         fun envelope(result: JSONObject) = result.put("id", id).put("method", "link.result")
         if (id.isEmpty() || !owned()) return null
         val result = when {
-            params !is JSONObject -> failure("params must be an object")
+            params !is JSONObject -> failure("invalid_params", "params must be an object")
             name == "device.guide" -> JSONObject().put("ok", true).put("payload", device.guidePayload())
             else -> slots.withPermit {
                 if (!owned()) return null
-                accepted[name]?.execute(params) ?: failure("unsupported command")
+                accepted[name]?.execute(params) ?: failure("unsupported", "unsupported command")
             }
         }
         // Measure the actual wire JSON, including escapes and UTF-8 expansion.
         val reply = envelope(result)
         val size = runCatching { ControlFraming.encodeMessage(reply).size }.getOrNull()
         if (size != null && size <= 96 * 1024) return reply
-        val error = envelope(failure("command output too large or invalid"))
+        val error = envelope(failure("failed", "command output too large or invalid"))
         return error.takeIf { ControlFraming.encodeMessage(it).size <= MAX_CONTROL_BYTES }
     }
 }

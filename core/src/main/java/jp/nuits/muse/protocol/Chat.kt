@@ -1,14 +1,20 @@
 package jp.nuits.muse.protocol
 
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.UUID
 
 private fun headers(vararg extra: NoiseHeader) = listOf(
@@ -17,6 +23,7 @@ private fun headers(vararg extra: NoiseHeader) = listOf(
 )
 private val json = NoiseHeader("Content-Type", "application/json")
 private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    .replace("%21", "!").replace("%7E", "~").replace("%27", "'").replace("%28", "(").replace("%29", ")")
 
 private fun Pair<Int, ByteArray>.result(): JSONObject {
     if (first !in 200..299) throw IOException("Chat request refused: HTTP $first")
@@ -25,16 +32,69 @@ private fun Pair<Int, ByteArray>.result(): JSONObject {
     return if (body.has("result")) body.getJSONObject("result") else body
 }
 
-suspend fun LinkSession.sendChat(message: String, sessionId: String? = null, voice: Boolean = false): ChatReceipt {
-    val body = JSONObject().put("message", message).put("device_id", device.nodeId)
-        .put("session_id", sessionId).put("output_modality", if (voice) "voice" else "text")
+data class SideChat(val sessionId: String, val exists: Boolean)
+
+private suspend fun LinkSession.postChat(
+    message: String,
+    sessionId: String?,
+    voice: Boolean?,
+    device: String?,
+    attachment: JSONObject? = null,
+): ChatReceipt {
+    val body = JSONObject().put("message", message).put("device_id", this.device.nodeId)
+        .put("session_id", sessionId).put("device", device)
+    if (voice != null) body.put("output_modality", if (voice) "voice" else "text")
+    if (attachment != null) {
+        val items = JSONArray()
+        if (message.isNotBlank()) items.put(JSONObject().put("type", "text").put("text", message))
+        body.put("items", items.put(attachment))
+    }
     val ack = request("POST", "/chat/stream", body.toString().toByteArray(), headers(json)).result()
     val session = ack.string("session_id")
-    if (sessionId != null && (sessionId != session || ack.opt("is_thread") != true))
+    val isThread = ack.opt("is_thread") == true
+    if (sessionId != null && (sessionId != session || !isThread))
         throw IOException("Side chat acknowledgement mismatch")
-    val id = ack.string("message_id") ?: ack.string("reply_to_message_id")
-    if (id.isNullOrBlank() || id.length > 512) throw IOException("Invalid chat acknowledgement")
-    return ChatReceipt(id, session)
+    val alias = ack.string("reply_to_message_id")
+    val id = ack.string("message_id") ?: alias
+    if (id.isNullOrBlank() || id.length > 512 || (alias != null && (alias.isBlank() || alias.length > 512)))
+        throw IOException("Invalid chat acknowledgement")
+    return ChatReceipt(id, session, alias, isThread)
+}
+
+suspend fun LinkSession.sendChat(
+    message: String,
+    sessionId: String? = null,
+    voice: Boolean = false,
+    device: String? = null,
+): ChatReceipt = postChat(message, sessionId, voice, device)
+
+private fun attachment(bytes: ByteArray, type: String, mimeType: String, filename: String?): JSONObject {
+    require(bytes.size in 1..2 * 1024 * 1024) { "Attachment must contain 1 byte to 2 MiB" }
+    return JSONObject().put("type", type).put("mime_type", mimeType)
+        .put("filename", filename?.takeIf { it.isNotEmpty() })
+        .put("data_base64", Base64.getEncoder().encodeToString(bytes))
+}
+
+/** Send a WAV voice note. A null voice setting lets Muse choose its reply modality. */
+suspend fun LinkSession.sendVoice(
+    wavBytes: ByteArray,
+    sessionId: String? = null,
+    message: String = "",
+    voice: Boolean? = null,
+    device: String? = null,
+): ChatReceipt = postChat(message, sessionId, voice, device,
+    attachment(wavBytes, "file", "audio/wav", "voice_note.wav"))
+
+suspend fun LinkSession.sendImage(
+    imageBytes: ByteArray,
+    mimeType: String,
+    sessionId: String? = null,
+    message: String = "",
+    filename: String? = null,
+    voice: Boolean = false,
+): ChatReceipt {
+    require(mimeType in setOf("image/jpeg", "image/png", "image/gif", "image/webp")) { "Unsupported image type" }
+    return postChat(message, sessionId, voice, null, attachment(imageBytes, "image", mimeType, filename))
 }
 
 suspend fun LinkSession.chatHistory(receipt: ChatReceipt): MuseTurn? {
@@ -47,7 +107,7 @@ suspend fun LinkSession.chatHistory(receipt: ChatReceipt): MuseTurn? {
 internal class ChatEvents {
     private val pending = ByteArrayOutputStream()
 
-    fun feed(bytes: ByteArray, accept: (JSONObject) -> Unit) {
+    inline fun feed(bytes: ByteArray, accept: (JSONObject) -> Unit) {
         var start = 0
         for (i in 0..bytes.size) {
             if (i != bytes.size && bytes[i] != 10.toByte()) continue
@@ -58,7 +118,7 @@ internal class ChatEvents {
         }
     }
 
-    fun finish(accept: (JSONObject) -> Unit) {
+    inline fun finish(accept: (JSONObject) -> Unit) {
         if (pending.size() == 0) return
         val line = pending.toByteArray()
         pending.reset()
@@ -73,61 +133,188 @@ internal class ChatEvents {
     }
 }
 
-/** Subscribe before posting. The stream buffers events arriving before the receipt. */
+/** On a shared chat, parentless replies belong to the last message.user until another user speaks. */
+internal class ReplyWindow(private val receipt: ChatReceipt, fresh: Boolean) {
+    val turn = MuseTurn(receipt)
+    private var afterNote = fresh
+    private var rowSeq = 0L
+    private var liveSeq = 0L
+
+    fun feed(event: JSONObject) {
+        val p = event.optJSONObject("payload") ?: return
+        val session = event.session(p)
+        if (session != null && receipt.sessionId != null && session != receipt.sessionId) return
+        val name = event.string("event")
+        val seq = event.opt("seq")
+        if (seq is Int || seq is Long) {
+            val number = (seq as Number).toLong()
+            if (name == "message.user" || name == "message.assistant") {
+                if (number <= rowSeq) return
+                rowSeq = number
+            } else {
+                if (number <= liveSeq) return
+                liveSeq = number
+            }
+        }
+        val id = event.message(p)
+        if (name == "message.user") {
+            afterNote = id in receipt.userIds
+            return
+        }
+        val parent = p.parent()
+        if (afterNote || parent in receipt.userIds || turn.hasReply(id) || turn.hasReply(parent))
+            turn.feed(event, inWindow = afterNote)
+    }
+}
+
+/** A missing side chat can be created by posting the first message. Other failures must not send. */
+private suspend fun LinkSession.subscription(sessionId: String?): DuplexNoiseStream? {
+    require(sessionId == null || sessionId.isNotBlank())
+    val stream = openStreamRequest("POST", "/chat/subscribe", headers(json, NoiseHeader("Accept", "application/x-ndjson")),
+        maxBufferBytes = 1024 * 1024)
+    try {
+        stream.sendBody(JSONObject().put("session_id", sessionId).toString().toByteArray(), endBody = true)
+        val status = withTimeout(30_000) { stream.awaitStatus() }
+        if (status in 200..299) return stream
+        if (status != 404 || sessionId == null) throw IOException("Chat subscription refused: HTTP $status")
+    } catch (error: Throwable) {
+        stream.close()
+        throw error
+    }
+    stream.close()
+    return null
+}
+
+/** Check existence without creating a thread or consuming events. */
+suspend fun LinkSession.openSideChat(sessionId: String): SideChat {
+    val stream = subscription(sessionId)
+    stream?.close()
+    return SideChat(sessionId, stream != null)
+}
+
+/** Keep one subscription across turns. onOpen runs before the first event is delivered. */
+suspend fun LinkSession.subscribeChat(
+    sessionId: String? = null,
+    onOpen: suspend () -> Unit = {},
+    consume: suspend (JSONObject) -> Unit,
+) {
+    val stream = subscription(sessionId) ?: throw IOException("Chat subscription refused: HTTP 404")
+    try {
+        onOpen()
+        val parser = ChatEvents()
+        while (true) parser.feed(stream.readChunk() ?: break) { consume(it) }
+        parser.finish { consume(it) }
+    } finally {
+        stream.close()
+    }
+}
+
+/** Subscribe before posting, except when the first message must create a side chat. */
 suspend fun LinkSession.chat(
     message: String,
     sessionId: String? = null,
     voice: Boolean = false,
     timeoutMs: Long = 120_000,
 ): List<ChatReply> = withTimeout(timeoutMs) {
-    val stream = openStreamRequest("POST", "/chat/subscribe", headers(json, NoiseHeader("Accept", "application/x-ndjson")),
-        maxBufferBytes = 1024 * 1024)
-    try {
-        stream.sendBody(JSONObject().put("session_id", sessionId).toString().toByteArray(), endBody = true)
-        stream.waitResponse()
-        val receipt = sendChat(message, sessionId, voice)
-        val turn = MuseTurn(receipt)
-        val parser = ChatEvents()
-        while (true) {
-            val remaining = turn.remainingMs()
-            if (remaining <= 0) break
-            val chunk = withTimeoutOrNull(remaining) { stream.readChunk() ?: ByteArray(0) } ?: break
-            if (chunk.isEmpty()) {
-                parser.finish(turn::feed)
-                if (turn.finalText == null) throw IOException("Chat subscription ended before reply")
-                break
-            }
-            parser.feed(chunk, turn::feed)
+    withChatLock(sessionId) {
+        var stream = subscription(sessionId)
+        val fresh = stream == null
+        try {
+            val receipt = sendChat(message, sessionId, voice)
+            if (fresh) stream = subscription(sessionId) ?: throw IOException("Side chat still missing after creation")
+            awaitReplies(checkNotNull(stream), receipt, fresh, sessionId != null)
+        } finally {
+            stream?.close()
         }
-        val completed = if (sessionId == null) turn else {
-            var history = chatHistory(receipt)
-            val expected = turn.replies.filter { it.bound && caption(it.text).isNotBlank() }
-                .map { it.messageId.removePrefix("assistant-msg-") }.toSet()
-            while (history == null || history.finalText.isNullOrBlank() || !history.replies
-                    .map { it.messageId.removePrefix("assistant-msg-") }.containsAll(expected)) {
-                kotlinx.coroutines.delay(500)
-                history = chatHistory(receipt)
-            }
-            history
-        }
-        val replies = completed.replies.filter { it.bound }.map { it.copy(text = caption(it.text)) }.filter { it.text.isNotBlank() }
-        if (replies.isEmpty()) throw IOException("No visible reply")
-        replies
-    } finally {
-        withContext(NonCancellable) { stream.close() }
     }
 }
 
-/** MP3 chunks for a voice-modality reply. The caller owns playback. */
+private fun MuseTurn.visible() = replies.filter { it.bound }.map { it.copy(text = caption(it.text)) }
+    .filter { it.text.isNotBlank() }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private suspend fun LinkSession.awaitReplies(
+    stream: DuplexNoiseStream,
+    receipt: ChatReceipt,
+    fresh: Boolean,
+    side: Boolean,
+): List<ChatReply> = coroutineScope {
+    val parser = ChatEvents()
+    val reader = ReplyWindow(receipt, fresh)
+    val turn = reader.turn
+    var ended = false
+    var lookup: Deferred<MuseTurn?>? = null
+    var retry = false
+    var deadline: Long? = null
+    var answer: List<ChatReply>? = null
+    try {
+        while (answer == null) {
+            val status = turn.terminalStatus
+            if (status != null && status != "completed") throw IOException("Muse task $status")
+            val quiet = if (ended) 0 else turn.remainingMs()
+            if (ended && turn.finalText == null && (turn.replies.isNotEmpty() || status == null))
+                throw IOException("Chat subscription ended before reply")
+            if (quiet <= 0) {
+                val visible = turn.visible()
+                if (!side || visible.isEmpty()) return@coroutineScope visible
+                if (deadline == null) deadline = System.nanoTime() + 5_000_000_000L
+                if (lookup == null) lookup = async {
+                    if (retry) delay(500)
+                    chatHistory(receipt)
+                }
+            }
+            // Always consume ready live data before trusting a history snapshot. A changed
+            // turn invalidates the in-flight request, including a response already queued.
+            select<Unit> {
+                if (!ended) stream.onChunk { result ->
+                    val before = turn.lastChange
+                    val bytes = stream.takeChunk(result)
+                    if (bytes == null) {
+                        ended = true
+                        parser.finish(reader::feed)
+                    } else parser.feed(bytes, reader::feed)
+                    if (turn.lastChange != before) {
+                        lookup?.cancel()
+                        lookup = null
+                        retry = false
+                        deadline = null
+                    }
+                }
+                lookup?.onAwait { history ->
+                    val expected = turn.visible().map { it.messageId.bare() }
+                    if (history?.finalText != null && expected.all(history::hasReply)) answer = history.visible()
+                    lookup = null
+                    retry = true
+                }
+                if (quiet in 1 until Long.MAX_VALUE) onTimeout(quiet) {}
+                deadline?.let { end ->
+                    onTimeout((end - System.nanoTime()) / 1_000_000) {
+                        throw IOException("Chat history did not settle")
+                    }
+                }
+            }
+        }
+        checkNotNull(answer)
+    } finally {
+        lookup?.cancel()
+    }
+}
+
+/** MP3 chunks for a voice-modality reply. Only a 404 switches to the legacy endpoint. */
 suspend fun LinkSession.streamTts(messageId: String, consume: suspend (ByteArray) -> Unit) {
     require(messageId.isNotBlank())
-    val stream = openStreamRequest("GET", "/api/voice/tts-stream?message_id=${encode(messageId)}",
-        headers(NoiseHeader("Accept", "audio/mpeg")), maxBufferBytes = 8 * 1024 * 1024)
-    try {
-        stream.halfClose()
-        withTimeout(30_000) { stream.waitResponse() }
-        while (true) consume(withTimeout(30_000) { stream.readChunk() } ?: break)
-    } finally {
-        withContext(NonCancellable) { stream.close() }
+    for (prefix in listOf("/api/voice/tts-stream", "/voice/tts-stream")) {
+        val stream = openStreamRequest("GET", "$prefix?message_id=${encode(messageId)}",
+            headers(NoiseHeader("Accept", "audio/mpeg")), maxBufferBytes = 8 * 1024 * 1024)
+        try {
+            stream.halfClose()
+            val status = withTimeout(30_000) { stream.awaitStatus() }
+            if (status == 404 && prefix.startsWith("/api/")) continue
+            if (status !in 200..299) throw IOException("TTS request refused: HTTP $status")
+            while (true) consume(withTimeout(30_000) { stream.readChunk() } ?: break)
+            return
+        } finally {
+            stream.close()
+        }
     }
 }

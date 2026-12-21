@@ -458,6 +458,19 @@ def verify_extra(kt, sdk_dir: Path) -> None:
     check(body[16] == join.session_params("thread"), "JOIN session_params mismatch")
     print("PASS: SRTP, SRTCP, STUN and JOIN")
 
+    from musegadget.voice_audio import Pcm48To24, _upsample24_to_48
+    import struct
+    samples = [((i * 1097) % 65536) - 32768 for i in range(1923)]
+    audio = struct.pack(f"<{len(samples)}h", *samples)
+    converted = kt.call("resample", {"pcm": b64e(audio)})
+    # JVM and Python libm / summation can round half-samples in opposite directions.
+    fmt = f"<{len(samples) // 2}h"
+    actual = struct.unpack(fmt, b64d(converted["down"]))
+    expected = struct.unpack(fmt, Pcm48To24().feed(audio))
+    assert max(abs(x - y) for x, y in zip(actual, expected)) <= 1
+    assert b64d(converted["up"]) == struct.pack(f"<{2 * len(samples)}h", *_upsample24_to_48(samples, 0))
+    print("PASS: streaming 48/24 kHz PCM (downsample within 1 LSB, upsample exact)")
+
     def run_py_voice(events: list[dict[str, Any]]) -> dict[str, Any]:
         g = ReplyGate()
         w_out = []
@@ -527,6 +540,61 @@ def verify_reply(kt: KotlinHelper, sdk_dir: Path) -> None:
     print(f"PASS: reply-text-v1 Python and Kotlin ({len(cases)} cases)")
 
 
+def verify_turns(kt: KotlinHelper) -> None:
+    from musegadget.muse_turn import MuseTurn, ReplayScope
+
+    def live(name, mid=None, parent=None, op="event", **fields):
+        payload = {"session_id": "side", "message_id": mid, "parent_message_id": parent, **fields}
+        return {"op": op, "value": {"type": "event", "event": name, "payload": payload}}
+
+    steps = [
+        {"op": "open"}, live("delta.message_done", "r1", "u1", content="One"),
+        {"op": "ack", "ack": "u1"}, live("task.status", parent="u1", status="completed"),
+        {"op": "expect"}, live("task.status", task_id="detail", status="running"),
+        live("message.assistant", "r2", "u2", display_text="Two"),
+        live("task.status", task_id="detail", status="completed"),
+        {"op": "ack", "ack": "u2", "follow_up": True}, {"op": "retire"},
+        live("delta.message_done", "late", op="idle", content="Idle"),
+        {"op": "stop", "ack": "stop"}, {"op": "open"},
+        live("delta.message_done", "assistant-msg-r1", content="Replay"),
+        {"op": "ack", "ack": "u3"}, live("message.assistant", "late", display_text="Replay"),
+        live("delta.message_done", "new", "stop", content="Stopped"),
+        live("task.status", task_id="detail", status="running"),
+        live("task.status", task_id="root", status="running"),
+        live("task.status", task_id="sub", status="running"),
+        live("task.status", task_id="sub", status="cancelled"),
+        live("delta.message_start", "r3", "u3"), live("delta.text_append", "r3", "r3", text="Three"),
+        live("message.assistant", "assistant-msg-r3", "u3", display_text="Three!"),
+        live("task.status", task_id="root", status="completed"),
+    ]
+    scope = ReplayScope()
+    expected = []
+    for step in steps:
+        op = step["op"]
+        ack = {"message_id": step.get("ack"), "is_thread": True, "session_id": "side"}
+        if op == "open":
+            turn = MuseTurn("side", owns_chat=True, replay_scope=scope)
+        elif op == "event":
+            turn.feed(step["value"])
+        elif op == "ack":
+            turn.acknowledge(ack, follow_up=step.get("follow_up", False))
+        elif op == "expect":
+            turn.expect_follow_up()
+        elif op == "retire":
+            turn.retire()
+        elif op == "idle":
+            scope.observe_idle(step["value"], "side")
+        elif op == "stop":
+            scope.retire_request(ack)
+        expected.append({"replies": [[key, r.text, r.done, r.bound] for key, r in turn.replies.items()],
+                         "complete": turn.complete(turn.last_activity), "terminal": turn.task_finished})
+
+    actual = kt.call("turns", {"steps": steps})["states"]
+    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        check(got == want, f"turn step {i} {steps[i]}: {got} != {want}")
+    print(f"PASS: ReplayScope and follow_up matched Python after each of {len(steps)} steps")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--commit", default=None, help="Override upstream SDK commit to verify against")
@@ -546,6 +614,7 @@ def main() -> None:
         verify_vm_select(kt, sdk_dir)
         verify_extra(kt, sdk_dir)
         verify_reply(kt, sdk_dir)
+        verify_turns(kt)
         from link_peer import verify_link
         verify_link(kt)
     finally:

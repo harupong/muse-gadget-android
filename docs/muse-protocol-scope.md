@@ -36,7 +36,12 @@ uv run --frozen --project tools/interop python tools/interop/verify_interop.py -
 単独でクローンした場合は `MUSE_SDK_DIR` を設定せずに `verify_interop.py` を実行すると、検証対象を `.cache/muse-gadget-sdk` に取得する。
 指定した上流ツリーでは自動 checkout を行わない。
 `verify_interop.py` は Kotlin/JVM 検証プロセスと公式 Python を接続し、ペアリング、VM 選択、拒否対象証明書、Noise、RTC、音声、チャットを照合する。
-`link_peer.py` は模擬 VM としてローカルの WebSocket 上で登録から TTS までを検証する。音声出力にはテスト用実装を使う。
+`link_peer.py` は模擬 VM としてローカルの WebSocket 上で登録、コマンドのエラー詳細、音の重複要求拒否、ストリームのキャンセルとペアリング解除を検証する。音声出力にはテスト用実装を使う。
+
+- `chat_peer.py` で親 ID のないメインの応答、新規スレッド作成、履歴照合中の追加応答、WAV と画像の送信、TTS の HTTP 404 時の切り替えを検証する。2 MiB の音声・画像はそれぞれ 16 KiB 以下の断片から復元し、送信前のデータと比較する。追質問と過去ターンの除外は上流 Python とイベントごとに照合する。
+- `avatar_peer.py` で Range 応答の欠落・不一致、サイズ超過、転送途中の変更が既存ファイルと更新番号を上書きしないことを確認する。
+- `video_peer.py` で TCP と UDP の接続、接続中の中止、切断要求、キャンセル、相手の BYE、無音による終了を検証する。各通話についてメディアの解放と終了要求の回数を確認する。
+
 `media-rtc/src/test/resources/vectors/` の2ファイルは公式ベクターが変わったときに同名ファイルを更新する。
 それ以外のベクターは実行時に上流から直接読む。挙動が食い違う場合は対象コミットの公式ベクターと Python 実装で再現させる。
 
@@ -66,6 +71,10 @@ uv run --frozen --project tools/interop python scripts/build_wakeword.py --commi
 APK を `armeabi-v7a` と `arm64-v8a` でそれぞれ起動し、実際に選択された ABI を確認する。
 合成データでペアリング情報の保存と削除、公式 Pairing v5 ベクター、Noise XX の接続と送受信、
 無音入力でのウェイクワード推論、Opus の符号化と復号、MP3 再生、チャットの表示文抽出を試す。
+検証アプリが録音権限を宣言しない場合、APK に `RECORD_AUDIO` が含まれないことも確認する。
+MP3 は再生中の重複要求、制限時間での停止、準備中と再生中の `close()`、終了後の再生拒否を確認する。
+BLE は広告開始の通知、停止時と Bluetooth を無効にしてから停止した場合の再有効化後の名前を確認する。
+[エミュレーターの BLE 対応](https://developer.android.com/studio/run/emulator-networking)は API 31 以降。2 台で確認する場合は、受信側でサービス UUID とメーカー情報を照合し、GATT 通知から `get_device_info` の応答を復元する。送信側の初期名が空白なら広告に端末名が含まれないことも確認する。
 H.264 は 3 バイトと 4 バイトの開始コードを含む Annex B の映像を Surface に渡し、復号されたフレーム数を確認する。
 実機の BLE 通知、録音、検出精度や実際の VM への接続は合成データの試験では確認できない。
 

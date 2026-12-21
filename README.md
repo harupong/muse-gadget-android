@@ -39,7 +39,7 @@ dependencies {
 ## ペアリングと保存
 
 - アプリ専用のバックアップ対象外ディレクトリを `GadgetStateStore` に渡します。例は `GadgetStateStore(File(context.noBackupFilesDir, "muse"))` です。保存内容は平文なので、利用者間で共有したりログに出力したりしないでください。保存先ごとに同じインスタンスを使います。
-- `AndroidBlePairingServer` には Bluetooth が有効で BLE Peripheral として機能する端末が必要です。Android 12 以降では `BLUETOOTH_CONNECT` と `BLUETOOTH_ADVERTISE` をアプリから実行時に要求します。ペアリングごとにインスタンスを作成して `start()` を呼びます。受付中は Bluetooth の表示名を一時的に変更します。終了時は `stop()` を呼びます。
+- `AndroidBlePairingServer` には Bluetooth が有効で BLE Peripheral として機能する端末が必要です。Android 12 以降では `BLUETOOTH_CONNECT` と `BLUETOOTH_ADVERTISE` をアプリから実行時に要求します。ペアリングごとにインスタンスを作成して `start()` を呼びます。受付中は Bluetooth 名を一時変更します。元の名前が空の場合や変更できない場合は端末名を含めずに広告するため、アプリでの検出可否は端末とスキャン条件に依存します。終了時は `stop()` を呼びます。Bluetooth がオフなら、同じプロセスが次の有効化を受け取った時に名前を戻します。復元前のプロセス終了や権限の取り消しがあると復元できません。
 - SDK トークンを使う場合は `store.saveSdkToken(...)` をペアリング開始前に実行します。トークンは `confirm_app` の確認後の暗号化ステータスに含めます。
 - `wifi: "optional"` を通知します。SSID とパスワードが空または省略された場合はトークンのみ保存します。新しいネットワークへの接続が必要な場合は `WifiSetup` を渡し、指定の認証方式を守って接続できた場合だけ `true` を返します。アプリ側で必要な権限と利用者の同意を取得してください。
 - 単回使用トークンの更新には `store.refresh(pairing)`、VM 起動には `store.wake(pairing, vmId)` を使います。更新後はペアリング情報を読み直します。別プロセスや複製した保存先から同じトークンを同時に更新しないでください。
@@ -49,8 +49,6 @@ dependencies {
 ペアリング済みの端末からサイドチャットに1件送信する例です。アプリが用意した空でないスレッド ID を `thread` に渡します。接続を維持するアプリでは `run` の終了結果（`LinkOutcome`）に応じて再接続や再認証を管理してください。
 
 ```kotlin
-import jp.nuits.muse.audio.AndroidSoundPlayer
-import jp.nuits.muse.audio.soundPlayCommand
 import jp.nuits.muse.protocol.*
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -68,48 +66,59 @@ suspend fun ask(store: GadgetStateStore, thread: String, message: String): Strin
             nodeId = pairing.nodeId,
             displayName = "Desk",
             version = "1.0",
-            guide = "Use desk.read to read a label. Use sound.play for short MP3 clips.",
-            capabilities = JSONObject().put("audio", true),
+            guide = "Use desk.read to read a label.",
         )
         val read = Command("desk.read", "Read a label",
             required = mapOf("key" to Parameter(JsonType.STRING, "Label key")),
         ) { args ->
             JSONObject().put("label", args.getString("key"))
         }
-        AndroidSoundPlayer().use { player ->
-            val link = LinkSession(
-                noiseHost = ServerHosts.noiseHost(pairing.noiseHost),
-                vmId = MuseApi.vmSessionId(vm),
-                vmAuthToken = vm.vmAuthToken,
-                device = device,
-                ownerGuard = { store.pairingMatchesOwner(owner) },
-                commands = { listOf(read, soundPlayCommand(player)) },
-                crashReports = store.crashReports,
-            )
-            val stop = CompletableDeferred<Unit>()
-            val connection = launch { link.run(stop) }
-            try {
-                link.waitRegistered()
-                link.chat(message, sessionId = thread).joinToString("\n") { it.text }
-            } finally {
-                stop.complete(Unit)
-                connection.join()
-            }
+        val link = LinkSession(
+            noiseHost = ServerHosts.noiseHost(pairing.noiseHost),
+            vmId = MuseApi.vmSessionId(vm),
+            vmAuthToken = vm.vmAuthToken,
+            device = device,
+            ownerGuard = { store.pairingMatchesOwner(owner) },
+            commands = { listOf(read) },
+            crashReports = store.crashReports,
+        )
+        val stop = CompletableDeferred<Unit>()
+        val connection = launch { link.run(stop) }
+        try {
+            link.waitRegistered()
+            link.chat(message, sessionId = thread).joinToString("\n") { it.text }
+        } finally {
+            stop.complete(Unit)
+            connection.join()
         }
     }
 ```
 
-- `Command` のハンドラーは成功時のペイロードを返します。例外・タイムアウト時は SDK が `ok: false` と `error` を返します。キャンセル可能な処理を使い、ブロッキング処理は適切なディスパッチャーで実行してください。
+- `Command` のハンドラーは成功時のペイロードを返します。Muse に理由を伝える場合は `throw CommandFailure("busy", "Wait for playback to finish", JSONObject().put("retry_ms", 500))` のように指定します。`ok` が `false` の応答に `error.code`、`error.message` と任意の `payload` が入ります。これらには公開できる情報だけを含めてください。その他の例外の本文は送信しません。キャンセル可能な処理を使い、ブロッキング処理は適切なディスパッチャーで実行してください。
 - 名前はドット区切りの小文字英数字と下線で、各部分は英字から始めます。全体で64文字以内です。`system.`、`file.`、`device.`、`link.` は予約されています。`device.guide` は SDK が登録します。
 - 実行制限は1〜600,000 ms、既定30,000 ms です。登録時のみ5,000 ms を加えます。登録全体が256 KiB を超える定義は実行対象からも外し、`onCommandsOmitted` で通知します。応答全体が96 KiB を超えた場合はエラーを返します。引数は必須・任意の型を確認し、宣言した項目だけを渡します。
-- `chat` は購読を開いてから送信します。サイドチャットでは履歴のセッション、端末、送信確認 ID と `root_message_execution_id` を照合します。送信だけなら `sendChat`、履歴の照合は `chatHistory` を使います。音声返信は `voice = true` を指定し、返信の `messageId` を `streamTts` に渡して MP3 断片を受け取ります。
+- `LinkSession.run` はインスタンスごとに1回だけ呼びます。送信失敗時は接続を破棄するため、再接続には新しいインスタンスを作ります。
 - 障害報告は任意です。常駐サービスの実行全体を `store.crashReports.trackService { ... }` で囲み、同じ `crashReports` を Link に渡します。処理から漏れた例外の回数を記録し、次の登録成功後に送ります。例外の本文やスタックは送りません。OS による強制終了は検出しません。
+
+## チャットと添付
+
+- `link.chat("こんにちは")` はメインチャットで自分の `message.user` に続く返信と、送信確認 ID から親子関係をたどれる返信を返します。他の利用者が送信した後も、受信中の返信は最後まで追います。表示できる文がないままタスクが完了した場合は空のリストを返します。タスク失敗は `IOException`、全体の期限切れは `TimeoutCancellationException` です。同じ接続・同じチャットでの `chat()` は順番に処理します。順番待ちも `timeoutMs` に含まれ、待機中に期限が切れた要求は送信しません。
+- `sessionId` にサイドチャット ID を指定すると、最初の購読が HTTP 404 の場合だけ、1回の送信でスレッドを作成して再購読します。`link.openSideChat(id).exists` は作成せずに存在を調べます。
+- サイドチャットでは `chatHistory` によりセッション、端末、送信確認 ID、`root_message_execution_id` を照合します。照合中に新しい返信が届いたら取り直し、返信が落ち着いてから5秒以内に履歴が揃わなければ `IOException` を返します。
+- 送信だけなら `sendChat`、WAV 音声ノートには `sendVoice(wavBytes, message = "要約して")`、画像には `sendImage(bytes, "image/png", message = "説明して")` を使います。添付は1バイトから2 MiB までで、画像は JPEG、PNG、GIF、WebP に対応します。音声ノートの `voice` を省略すると返信形式は Muse が決めます。
+- 音声での返信は `voice = true` を指定し、返信の `messageId` を `streamTts` に渡して MP3 断片を受け取ります。`/api/voice/tts-stream` が HTTP 404 の場合だけ `/voice/tts-stream` を使います。
+
+専用サイドチャットを複数ターンにわたり購読する場合は、同じ接続・同じスレッドで1個の `ReplayScope` を共有します。`subscribeChat` の `onOpen` で購読開始を確認し、同じコルーチンで次の順に処理します。
+
+1. ターンごとに `val turn = MuseTurn(id, ownsChat = true, replayScope = scope)` を作り、受信イベントを `turn.feed(event)` に渡します。送信後は `turn.acknowledge(receipt)` で送信確認前に届いたイベントを反映します。
+2. 同じターンで追質問するときは送信前に `turn.expectFollowUp()` を呼び、受信した追加の送信確認を `turn.acknowledge(receipt, followUp = true)` に渡します。`complete()` で応答完了、`settled()` で空応答の猶予時間の経過を判定できます。
+3. ターンを終了するときは `turn.retire()` を呼びます。待機中のイベントは `scope.observeIdle(event, id)`、応答を待たない送信は `scope.retireRequest(receipt)` で記録します。記録した ID を持つ再送イベントは次のターンから除外されます。
 
 ## 音声・映像・ウェイクワード
 
-`RealtimeVoiceCall` と `RealtimeVideoCall` の `run` は `VoicePcmSource` と `VoicePcmSink` を受け取ります。既定の実装は `AndroidMic24kCapture` と `AndroidPcm24kTrack` です。音声は 24 kHz、モノラル、PCM16LE です。録音前にアプリで `RECORD_AUDIO` を取得し、終了したら両方を閉じます。映像は `VideoH264Sink` を実装するか、`AndroidH264SurfaceDecoder.attachSurface` を使い、終了時に `release()` を呼びます。
+`RealtimeVoiceCall` と `RealtimeVideoCall` の `run` は `VoicePcmSource` と `VoicePcmSink` を受け取ります。既定の実装は `AndroidMic24kCapture` と `AndroidPcm24kTrack` です。音声は 24 kHz、モノラル、PCM16LE です。録音するアプリだけが、アプリ側の `AndroidManifest.xml` に `<uses-permission android:name="android.permission.RECORD_AUDIO" />` を宣言し、録音前に実行時権限を取得します。通話終了後は入力と出力を閉じます。映像は `VideoH264Sink` を実装するか、`AndroidH264SurfaceDecoder.attachSurface` を使い、終了時に `release()` を呼びます。
 
-`AvatarSync.sync` はアプリ専用の保存先に静止画と状態別 MP4 を同期します。`soundPlayCommand` は同じ VM の MP3（最大512 KiB）を取得し、30秒まで再生します。成功は再生開始を示します。`WakeWordDetector` には 24 kHz のモノラル音声を `ShortArray` で渡し、終了時に `close()` を呼びます。
+`AvatarSync.sync` はアプリ専用の保存先に静止画と状態別 MP4 を同期します。`soundPlayCommand` は同じ VM の MP3（最大512 KiB）を取得し、30秒まで再生します。成功は再生開始を示します。サービスなど、音の再生中も存続する所有者が `AndroidSoundPlayer` を保持し、`commands = { listOf(soundPlayCommand(player)) }` で登録します。ダウンロード中と再生中の要求には `busy` を返します。`close()` は準備や再生を停止するため、プレーヤーの利用を終える時に呼びます。`WakeWordDetector` には 24 kHz のモノラル音声を `ShortArray` で渡し、終了時に `close()` を呼びます。
 
 ## ビルドと検証
 

@@ -128,7 +128,7 @@ class AndroidBlePairingServer(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var gattServer: BluetoothGattServer? = null
     private var txCharacteristic: BluetoothGattCharacteristic? = null
-    private var savedAdapterName: String? = null
+    private var savedAdapterName: PairingName? = null
 
     @Volatile
     private var activeDevice: BluetoothDevice? = null
@@ -235,12 +235,7 @@ class AndroidBlePairingServer(
         val sdkToken = store.loadSdkToken()
         val identity = store.loadOrCreateIdentity()
 
-        val original = bt.name
-        check(!original.isNullOrBlank()) { "Cannot restore the Bluetooth adapter name" }
-        if (original != identity.bleName) {
-            check(bt.setName(identity.bleName)) { "Cannot set the pairing name" }
-            savedAdapterName = original
-        }
+        savedAdapterName = PairingName.change(bt.name, identity.bleName, bt::setName)
 
         setupNet.start()
 
@@ -278,7 +273,7 @@ class AndroidBlePairingServer(
                         return@post
                     }
                     try {
-                        startAdvertising(adv)
+                        startAdvertising(adv, bt.name == identity.bleName)
                     } catch (_: Exception) {
                         stop("BLEアドバタイズを開始できませんでした")
                     }
@@ -401,7 +396,7 @@ class AndroidBlePairingServer(
         return identity
     }
 
-    private fun startAdvertising(adv: BluetoothLeAdvertiser) {
+    private fun startAdvertising(adv: BluetoothLeAdvertiser, includeName: Boolean) {
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setConnectable(true)
@@ -409,10 +404,10 @@ class AndroidBlePairingServer(
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .build()
 
-        // Split LocalName + ManufacturerData (26 bytes) and 128-bit Service UUID (18 bytes) across
-        // AdvertiseData and ScanResponse so neither exceeds the 31-byte BLE legacy packet limit!
+        // Never broadcast the user's own name or let a long local name overflow a legacy packet.
+        if (!includeName) onStatusUpdate("Bluetooth の端末名を含めずにペアリングを開始します")
         val advData = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .setIncludeDeviceName(includeName)
             .setIncludeTxPowerLevel(false)
             .addManufacturerData(BleSetupController.PAIRED_FLAG_COMPANY_ID, byteArrayOf(0x00))
             .build()
@@ -479,12 +474,9 @@ class AndroidBlePairingServer(
         } catch (_: Exception) {
         }
         controller?.close()
-        val orig = savedAdapterName
-        if (!orig.isNullOrBlank()) {
-            try {
-                adapter?.name = orig
-            } catch (_: Exception) {
-            }
+        savedAdapterName?.let { saved ->
+            val restore = RestoreAdapterName(context.applicationContext, checkNotNull(adapter), saved)
+            if (Looper.myLooper() == mainHandler.looper) restore.start() else mainHandler.post(restore::start)
         }
         onClosed(reason)
     }
