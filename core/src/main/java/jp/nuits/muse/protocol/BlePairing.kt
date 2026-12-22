@@ -656,6 +656,16 @@ class BleSetupController(
     private val stateLock = ReentrantLock()
     private var plaintextBlocked = false
     private var provisioning = false
+    private var phoneGone = false
+    /** Provisioning ended, well or badly, and its message must outlast the disconnect that follows. */
+    private var outcomeShown = false
+
+    fun onConnect() {
+        stateLock.withLock {
+            phoneGone = false
+            outcomeShown = false
+        }
+    }
 
     fun onWrite(packet: ByteArray) {
         val complete = synchronized(assembler) { assembler.feed(packet) }
@@ -671,8 +681,13 @@ class BleSetupController(
 
     fun onDisconnect() {
         synchronized(assembler) { assembler.reset() }
-        stateLock.withLock { plaintextBlocked = false }
+        val interrupted = stateLock.withLock {
+            plaintextBlocked = false
+            phoneGone = true
+            !outcomeShown
+        }
         pairing.reset()
+        if (interrupted) onStatusLog(DISCONNECTED_TEXT)
     }
 
     fun close() {
@@ -680,7 +695,7 @@ class BleSetupController(
         worker.shutdownNow()
     }
 
-    private fun handleMessage(raw: ByteArray, decrypted: Boolean = false) {
+    internal fun handleMessage(raw: ByteArray, decrypted: Boolean = false) {
         val command = try {
             JSONObject(String(raw, Charsets.UTF_8))
         } catch (_: Exception) {
@@ -842,11 +857,17 @@ class BleSetupController(
                 try {
                     provision(creds, commitFn)
                 } catch (err: ProvisionFailedException) {
-                    onStatusLog("プロビジョニング失敗: ${err.status}")
+                    val phoneLeft = stateLock.withLock {
+                        outcomeShown = !phoneGone
+                        phoneGone
+                    }
+                    // Without the phone the credentials cannot be saved: the disconnect is the cause.
+                    if (!phoneLeft) onStatusLog("プロビジョニング失敗: ${err.status}")
                     sendStatus(err.status, gen)
                     transport.disconnect(500L)
                     return@Thread
                 }
+                stateLock.withLock { outcomeShown = true }
                 sendStatus("auth_ok", gen)
                 onStatusLog("ペアリング完了！")
                 onComplete()
@@ -893,6 +914,7 @@ class BleSetupController(
     }
 
     companion object {
+        const val DISCONNECTED_TEXT = "接続が切れました。もう一度 Muse アプリから接続してください"
         const val SERVICE_UUID = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
         const val RX_UUID = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
         const val TX_UUID = "d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c"

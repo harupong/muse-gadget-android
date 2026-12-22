@@ -254,7 +254,7 @@ class AndroidBlePairingServer(
             transport = this,
             network = setupNet,
             wifiSetup = wifiSetup,
-            onStatusLog = onStatusUpdate,
+            onStatusLog = { msg -> if (!stopped.get()) onStatusUpdate(msg) },
             provision = { creds, commit -> verifyAndSaveProvision(creds, commit, identity.setupNodeId, sdkToken) },
             onComplete = {
                 if (!stopped.get()) {
@@ -288,6 +288,7 @@ class AndroidBlePairingServer(
                     }
                     activeDevice = device
                     negotiatedMtu = BleFraming.DEFAULT_ATT_MTU
+                    ctrl.onConnect()
                     onStatusUpdate("スマホがBLE接続しました。認証を開始しています...")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (activeDevice?.address == device.address) {
