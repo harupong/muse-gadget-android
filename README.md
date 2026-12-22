@@ -2,6 +2,8 @@
 
 Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリです。[Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) のプロトコルを実装しています。Android 11（API 30）以上を対象とし、UI や端末の操作は利用アプリで実装します。
 
+このリポジトリは [nuitsjp/muse-gadget-android](https://github.com/nuitsjp/muse-gadget-android) の個人用フォークです。`fork` ブランチで開発し、`v0.1.0-fork.1` のように元の版と通し番号を並べたタグで公開します。運用は [AGENTS.md](AGENTS.md) を参照してください。
+
 | AAR | 機能 | 依存関係 |
 |---|---|---|
 | `core` | BLE Pairing v5、Device API、Noise XX、Link、コマンド、チャット、TTS、クラッシュ報告 | ネイティブ依存なし |
@@ -12,7 +14,7 @@ Wi-Fi 経由で Muse VM へ接続する Android 向け Kotlin ライブラリで
 
 ## 導入
 
-[JitPack](https://jitpack.io/#nuitsjp/muse-gadget-android/v0.1.0) から必要なモジュールを取得します。以下は `v0.1.0` で通話とウェイクワードを利用する例です。ローカルでのビルドと検証は[発行前の確認](docs/muse-protocol-scope.md#発行前の確認)を参照してください。
+[JitPack](https://jitpack.io/#harupong/muse-gadget-android/v0.1.0-fork.1) から必要なモジュールを取得します。以下は `v0.1.0-fork.1` で通話とウェイクワードを利用する例です。ローカルでのビルドと検証は[発行前の確認](docs/muse-protocol-scope.md#発行前の確認)を参照してください。
 
 ```kotlin
 // settings.gradle.kts の dependencyResolutionManagement 内
@@ -20,7 +22,7 @@ repositories {
     google()
     mavenCentral()
     maven("https://jitpack.io") {
-        content { includeGroup("com.github.nuitsjp.muse-gadget-android") }
+        content { includeGroup("com.github.harupong.muse-gadget-android") }
     }
 }
 ```
@@ -28,13 +30,13 @@ repositories {
 ```kotlin
 // アプリの build.gradle.kts
 dependencies {
-    val version = "v0.1.0"
-    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:$version")
-    implementation("com.github.nuitsjp.muse-gadget-android:wakeword:$version")
+    val version = "v0.1.0-fork.1"
+    implementation("com.github.harupong.muse-gadget-android:media-rtc:$version")
+    implementation("com.github.harupong.muse-gadget-android:wakeword:$version")
 }
 ```
 
-テキスト対話だけなら `com.github.nuitsjp.muse-gadget-android:core:$version` を指定します。
+テキスト対話だけなら `com.github.harupong.muse-gadget-android:core:$version` を指定します。
 
 ## ペアリングと保存
 

@@ -7,7 +7,7 @@ plugins {
 subprojects {
     apply(plugin = "com.android.library")
     apply(plugin = "maven-publish")
-    group = "com.github.nuitsjp.muse-gadget-android"
+    group = "com.github.harupong.muse-gadget-android"
     version = providers.gradleProperty("releaseVersion").getOrElse("0.1.0-SNAPSHOT")
 
     val noticeDir = layout.buildDirectory.dir("generated/notices").get().asFile
@@ -41,7 +41,7 @@ subprojects {
                 pom {
                     name.set(project.name)
                     description.set("Muse Gadget Android client – " + project.name)
-                    url.set("https://github.com/nuitsjp/muse-gadget-android")
+                    url.set("https://github.com/harupong/muse-gadget-android")
                     licenses { license {
                         name.set("MIT License")
                         url.set("https://opensource.org/license/mit")
