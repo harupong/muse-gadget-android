@@ -120,6 +120,8 @@ suspend fun ask(store: GadgetStateStore, thread: String, message: String): Strin
 
 `RealtimeVoiceCall` と `RealtimeVideoCall` の `run` は `VoicePcmSource` と `VoicePcmSink` を受け取ります。既定の実装は `AndroidMic24kCapture` と `AndroidPcm24kTrack` です。音声は 24 kHz、モノラル、PCM16LE です。録音するアプリだけが、アプリ側の `AndroidManifest.xml` に `<uses-permission android:name="android.permission.RECORD_AUDIO" />` を宣言し、録音前に実行時権限を取得します。通話終了後は入力と出力を閉じます。映像は `VideoH264Sink` を実装するか、`AndroidH264SurfaceDecoder.attachSurface` を使い、終了時に `release()` を呼びます。
 
+`CallSilenceTimer` は無音が続いた通話を終えるまでの時間を決めます。既定は発話または返答の後が5秒、質問の後が10秒、何も話さないままなら7秒で、残り3秒から秒数を通知します。`RealtimeVideoCall` は Muse が処理中かどうかを判別できないため、`CallSilenceTimer(replyMs = CallSilenceTimer.VIDEO_REPLY_MS) { ... }` で15秒にしてください。`RealtimeVoiceCall` は、応答中のままサーバーからの受信と再生が25秒止まると、その状態を解除して無音の計時を始めます。終了時には理由、状態、受信イベントの種別と件数をログタグ `EchoMuseVoiceCall` に出力します。会話の内容は出力しません。
+
 `AvatarSync.sync` はアプリ専用の保存先に静止画と状態別 MP4 を同期します。`soundPlayCommand` は同じ VM の MP3（最大512 KiB）を取得し、30秒まで再生します。成功は再生開始を示します。サービスなど、音の再生中も存続する所有者が `AndroidSoundPlayer` を保持し、`commands = { listOf(soundPlayCommand(player)) }` で登録します。ダウンロード中と再生中の要求には `busy` を返します。`close()` は準備や再生を停止するため、プレーヤーの利用を終える時に呼びます。`WakeWordDetector` には 24 kHz のモノラル音声を `ShortArray` で渡し、終了時に `close()` を呼びます。
 
 ## ビルドと検証

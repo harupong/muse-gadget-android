@@ -1,5 +1,6 @@
 package jp.nuits.muse.protocol
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -126,6 +127,11 @@ class ReplyGate {
         }
     }
 
+    /** Gives up on a response whose end the server never announced. */
+    fun forgetOpenResponse() {
+        openResponse = null
+    }
+
     fun takeFlush(): Pair<Boolean, Boolean> {
         val res = flushPlaying to flushWaiting
         flushPlaying = false
@@ -243,9 +249,19 @@ class RealtimeVoiceCall(
     private val halfDuplex: Boolean = true,
     private val overallTimeoutSec: Double = 300.0,
     private val onRemoteCleanupFailed: ((callId: String, bodyBytes: ByteArray) -> Unit)? = null,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onEvent: (VoiceCallEvent) -> Unit = {},
 ) {
     companion object {
+        private const val TAG = "EchoMuseVoiceCall"
+        private const val AUDIBLE_RMS = 300
+        private const val READY_TIMEOUT_MS = 35_000L
+        private const val MAX_LOGGED_KINDS = 32
+
+        const val END_IDLE = "idle_timeout"
+        const val END_STALE_BUSY = "stale_busy_timeout"
+        const val END_OVERALL = "overall_timeout"
+
         const val SAMPLE_RATE = 24000
         const val FRAME_SAMPLES = 960
         const val FRAME_BYTES = FRAME_SAMPLES * 2 // 1920 bytes = 40 ms
@@ -292,6 +308,14 @@ class RealtimeVoiceCall(
             require(pcm.size % 2 == 0 && pcm.size <= MAX_AUDIO_BYTES) { "Invalid PCM16 length" }
             return pcm
         }
+
+        private fun hasAudibleFrame(pcm: ByteArray): Boolean {
+            for (offset in pcm.indices step FRAME_BYTES) {
+                val end = minOf(offset + FRAME_BYTES, pcm.size)
+                if (pcmRms(pcm.copyOfRange(offset, end)) >= AUDIBLE_RMS) return true
+            }
+            return false
+        }
     }
 
     val callId: String = UUID.randomUUID().toString()
@@ -310,6 +334,9 @@ class RealtimeVoiceCall(
     @Volatile
     private var heldByServer = false
 
+    /** The hold went stale: the microphone stays closed, but the hold no longer keeps the call open. */
+    private var holdIsStale = false
+
     @Volatile
     private var micEpoch = 0
 
@@ -324,6 +351,19 @@ class RealtimeVoiceCall(
     private var latestResponseId: String? = null
     private var working = false
 
+    private val staleGuard = StaleBusyGuard()
+    private var staleRecoveries = 0
+    /** Set while nothing has come from the server since the last recovery. */
+    private var recoveredFromStale = false
+    private var lastPendingBytes = 0
+
+    /** Event types only, never their contents. */
+    private val eventCounts = LinkedHashMap<String, Int>()
+    private var pendingHandoffs = 0
+
+    @Volatile
+    private var finishedAs: String? = null
+
     private data class QueuedFrame(val pcm: ByteArray, val audible: Boolean)
     private val playbackQueue = ArrayDeque<QueuedFrame>()
     private var playbackBytes = 0
@@ -336,12 +376,16 @@ class RealtimeVoiceCall(
     private val waitingItems = mutableListOf<HeldItem>()
     private var waitingBytes = 0
 
-    private lateinit var sinkRef: VoicePcmSink
+    internal lateinit var sinkRef: VoicePcmSink
 
     private class InputGatedException : Exception()
 
     fun requestHangup(reason: String = "user_hangup") {
-        stopRequested.complete(reason)
+        finish(reason)
+    }
+
+    private fun finish(reason: String) {
+        if (stopRequested.complete(reason)) finishedAs = reason
     }
 
     suspend fun bargeIn() {
@@ -363,7 +407,7 @@ class RealtimeVoiceCall(
 
     suspend fun run(source: VoicePcmSource, sink: VoicePcmSink): String {
         sinkRef = sink
-        val startedMonoMs = System.currentTimeMillis()
+        val startedMonoMs = nowMs()
         var endReason = "remote_end"
 
         try {
@@ -392,6 +436,7 @@ class RealtimeVoiceCall(
             throw e
         } finally {
             remoteEnded = true
+            logCallEnd(nowMs() - startedMonoMs)
             withContext(NonCancellable) {
                 flushAllPlayback()
                 cleanupRemoteCall()
@@ -444,7 +489,7 @@ class RealtimeVoiceCall(
         if (!halfDuplex) return false
         val hasQueuedAudible = synchronized(lock) { audibleFrames > 0 }
         val sinkActive = sinkRef.queuedBytes > 0
-        return hasQueuedAudible || sinkActive || System.currentTimeMillis() < playingUntilMs
+        return hasQueuedAudible || sinkActive || nowMs() < playingUntilMs
     }
 
     private suspend fun receiveLoop() {
@@ -476,13 +521,13 @@ class RealtimeVoiceCall(
                 throw IOException("Voice stream ended before readiness")
             }
             drainPlayback()
-            stopRequested.complete("remote_end")
+            finish("remote_end")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             fatalStreamError = e
             if (!ready.isCompleted) ready.completeExceptionally(e)
-            stopRequested.complete("error:${e.message ?: e.javaClass.simpleName}")
+            finish("error:${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -493,8 +538,14 @@ class RealtimeVoiceCall(
         return -1
     }
 
-    private suspend fun handleNdjsonEvent(event: JSONObject) {
+    internal suspend fun handleNdjsonEvent(event: JSONObject) {
         val kind = event.optString("type", "")
+        synchronized(lock) {
+            if (kind in eventCounts || eventCounts.size < MAX_LOGGED_KINDS) {
+                eventCounts[kind] = (eventCounts[kind] ?: 0) + 1
+            }
+            if (isServerActivity(event, kind)) noteServerActivityLocked()
+        }
         when (kind) {
             "error" -> {
                 val code = event.optJSONObject("error")?.optString("code", "")
@@ -514,7 +565,10 @@ class RealtimeVoiceCall(
             }
             "hatch.voice.switch_input_hold" -> {
                 val h = event.optBoolean("held", false)
-                if (heldByServer != h) micEpoch += 1
+                if (heldByServer != h) {
+                    micEpoch += 1
+                    synchronized(lock) { holdIsStale = false }
+                }
                 heldByServer = h
             }
             "input_audio_buffer.speech_started" -> {
@@ -529,7 +583,7 @@ class RealtimeVoiceCall(
                     item.optString("name", "").trim().lowercase() == "stop"
                 ) {
                     drainPlayback()
-                    stopRequested.complete("remote_stop")
+                    finish("remote_stop")
                     return
                 }
             }
@@ -550,6 +604,7 @@ class RealtimeVoiceCall(
                 val msgId = ReplyGate.identifier(event.opt("response_message_id"))
                 val pending = event.optInt("async_handoffs_pending", 0)
                 synchronized(lock) {
+                    pendingHandoffs = pending
                     if (msgId != null) {
                         val itemId = activeTurns[msgId]
                         if (itemId != null) {
@@ -618,7 +673,9 @@ class RealtimeVoiceCall(
         val pcm = extractAudioFromEvent(event)
         if (pcm != null && pcm.isNotEmpty()) {
             val allZero = pcm.all { it == 0.toByte() }
+            val audible = !allZero && hasAudibleFrame(pcm)
             synchronized(lock) {
+                if (audible) noteServerActivityLocked()
                 if (allZero && playbackBytes == 0 && waitingBytes == 0) {
                     if (ready.isCompleted) {
                         replyGate.audioVerdict(event)
@@ -640,6 +697,25 @@ class RealtimeVoiceCall(
                 }
             }
         }
+    }
+
+    /**
+     * Whether an event shows that the server is still getting somewhere. Audio is judged by its
+     * sound instead, as the stream may carry silence for as long as the call lasts.
+     */
+    private fun isServerActivity(event: JSONObject, kind: String): Boolean = when (kind) {
+        "response.output_audio.delta", "response.audio.delta" -> false
+        "hatch.voice.switch_input_hold" -> event.optBoolean("held", false) != heldByServer
+        else -> (kind.startsWith("response.") ||
+            kind.startsWith("conversation.item.") ||
+            kind.startsWith("input_audio_buffer.") ||
+            kind.startsWith("hatch.voice.")) &&
+            listOf("ping", "heartbeat", "keepalive", "keep_alive").none { kind.endsWith(it) }
+    }
+
+    private fun noteServerActivityLocked() {
+        staleGuard.activity(nowMs())
+        recoveredFromStale = false
     }
 
     private fun updateWorkingLocked(workingNow: Boolean) {
@@ -667,7 +743,7 @@ class RealtimeVoiceCall(
         while (offset < pcm.size) {
             val end = minOf(offset + FRAME_BYTES, pcm.size)
             val part = pcm.copyOfRange(offset, end)
-            val audible = pcmRms(part) >= 300
+            val audible = pcmRms(part) >= AUDIBLE_RMS
             playbackQueue.addLast(QueuedFrame(part, audible))
             if (audible) {
                 audibleFrames += 1
@@ -712,11 +788,11 @@ class RealtimeVoiceCall(
 
     private suspend fun drainPlayback() {
         remoteEnded = true
-        val deadline = System.currentTimeMillis() + 5200L
-        while (System.currentTimeMillis() < deadline) {
+        val deadline = nowMs() + 5200L
+        while (nowMs() < deadline) {
             val hasWork = synchronized(lock) { playbackQueue.isNotEmpty() } ||
                 sinkRef.queuedBytes > 0 ||
-                System.currentTimeMillis() < playingUntilMs
+                nowMs() < playingUntilMs
             if (!hasWork) break
             delay(FRAME_MS)
         }
@@ -726,7 +802,7 @@ class RealtimeVoiceCall(
         val hasOpenOrQueued = synchronized(lock) {
             audibleFrames > 0 || replyGate.openResponse != null
         }
-        return hasOpenOrQueued || sinkRef.queuedBytes > 0 || System.currentTimeMillis() < playingUntilMs
+        return hasOpenOrQueued || sinkRef.queuedBytes > 0 || nowMs() < playingUntilMs
     }
 
     private suspend fun inputLoop(source: VoicePcmSource) {
@@ -797,7 +873,6 @@ class RealtimeVoiceCall(
         while (!remoteEnded || synchronized(lock) { playbackQueue.isNotEmpty() }) {
             val next = synchronized(lock) { playbackQueue.peekFirst() }
             if (next == null) {
-                val now = System.currentTimeMillis()
                 val stillSpeaking = isSpeakingOrResponseOpen()
                 if (reportedSpeaking && !stillSpeaking) {
                     reportedSpeaking = false
@@ -816,7 +891,7 @@ class RealtimeVoiceCall(
                 if (removed.audible) audibleFrames -= 1
             }
             val pendingBytes = sinkRef.writePcm(next.pcm)
-            val now = System.currentTimeMillis()
+            val now = nowMs()
             val heldMs = (pendingBytes * 1000L) / (SAMPLE_RATE * 2)
             if (next.audible) {
                 playingUntilMs = maxOf(playingUntilMs, now + heldMs + SETTLE_MS)
@@ -827,25 +902,80 @@ class RealtimeVoiceCall(
     }
 
     private suspend fun watchdogLoop(startedMonoMs: Long) {
-        val readyDeadlineMs = startedMonoMs + 35_000L
-        val overallMs = (overallTimeoutSec * 1000).toLong()
         while (!remoteEnded) {
-            val now = System.currentTimeMillis()
-            if (now - startedMonoMs >= overallMs) {
-                stopRequested.complete("overall_timeout")
-                return
-            }
-            if (!ready.isCompleted && now >= readyDeadlineMs) {
-                stopRequested.complete("ready_timeout")
-                return
-            }
-            val thinking = synchronized(lock) { working || activeTurns.isNotEmpty() }
-            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || isSpeakingOrResponseOpen())) {
-                stopRequested.complete("idle_timeout")
+            val reason = watchdogTick(startedMonoMs)
+            if (reason != null) {
+                finish(reason)
                 return
             }
             delay(100L)
         }
+    }
+
+    /** Returns why the call has to end now, or null to go on. */
+    internal fun watchdogTick(startedMonoMs: Long): String? {
+        val now = nowMs()
+        if (now - startedMonoMs >= (overallTimeoutSec * 1000).toLong()) return END_OVERALL
+        if (!ready.isCompleted) {
+            return if (now - startedMonoMs >= READY_TIMEOUT_MS) "ready_timeout" else null
+        }
+        releaseStaleBusy(now)
+        if (!silenceTimer.expired(isBusy(), now)) return null
+        return if (synchronized(lock) { recoveredFromStale }) END_STALE_BUSY else END_IDLE
+    }
+
+    private fun isBusy(): Boolean {
+        val waitingForServer = synchronized(lock) {
+            working || activeTurns.isNotEmpty() || (heldByServer && !holdIsStale)
+        }
+        return waitingForServer || isSpeakingOrResponseOpen()
+    }
+
+    /**
+     * Drops the state that keeps the call open once neither the server nor the playback has moved
+     * for [StaleBusyGuard.STALE_BUSY_TIMEOUT_MS], so that the silence timer can end the call.
+     */
+    private fun releaseStaleBusy(now: Long) {
+        val busy = isBusy()
+        val stalledPlayback: Boolean
+        synchronized(lock) {
+            // Audio counts as playing only while it moves: a sink that stopped draining is stuck too.
+            val pendingBytes = playbackBytes + sinkRef.queuedBytes
+            val playing = now < playingUntilMs || pendingBytes != lastPendingBytes
+            lastPendingBytes = pendingBytes
+            if (!staleGuard.expired(busy, playing, now)) return
+
+            stalledPlayback = pendingBytes > 0
+            staleRecoveries += 1
+            recoveredFromStale = true
+            Log.w(TAG, "Stale busy after ${StaleBusyGuard.STALE_BUSY_TIMEOUT_MS}ms, releasing: ${busyFlagsLocked()}")
+
+            settledTurns.putAll(activeTurns)
+            activeTurns.clear()
+            replyGate.forgetOpenResponse()
+            holdIsStale = heldByServer
+            if (stalledPlayback) {
+                flushAllPlaybackLocked()
+                lastPendingBytes = 0
+            }
+            updateWorkingLocked(false)
+        }
+        if (stalledPlayback) onEvent(VoiceCallEvent.PlaybackFlushed)
+        Log.i(TAG, "Busy released, silence timer running")
+    }
+
+    private fun busyFlagsLocked(): String =
+        "working=$working activeTurns=${activeTurns.size} openResponse=${replyGate.openResponse != null} " +
+            "heldByServer=$heldByServer pendingHandoffs=$pendingHandoffs audibleFrames=$audibleFrames " +
+            "playbackBytes=$playbackBytes sinkBytes=${sinkRef.queuedBytes}"
+
+    private fun logCallEnd(durationMs: Long) {
+        // What follows "error:" is an exception message, which may quote what the server sent.
+        val reason = (finishedAs ?: "cancelled").substringBefore(':')
+        val summary = synchronized(lock) {
+            "staleRecoveries=$staleRecoveries ${busyFlagsLocked()} events=$eventCounts"
+        }
+        Log.i(TAG, "Call ended: reason=$reason durationMs=$durationMs $summary")
     }
 
     private suspend fun cleanupRemoteCall() {
